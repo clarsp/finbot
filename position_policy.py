@@ -63,6 +63,12 @@ TRAILING_DEFAULTS = {
     'profit_trailing_arming_basis': 'amount',
     'profit_trailing_prime_arm_usd': 10.0,
     'profit_trailing_major_arm_usd': 20.0,
+    'profit_trailing_prime_arm_spend_pct': 0.05,
+    'profit_trailing_major_arm_spend_pct': 0.10,
+    'profit_trailing_prime_target_fraction': 0.50,
+    'profit_trailing_major_target_fraction': 0.80,
+    'profit_trailing_prime_min_arm_usd': 2.0,
+    'profit_trailing_major_min_arm_usd': 4.0,
     'profit_trailing_interval_minutes': 30.0,
     'profit_trailing_prime_arm_atr': 0.5,
     'profit_trailing_major_arm_atr': 1.0,
@@ -85,6 +91,12 @@ def trailing_rules(rules=None):
         raise ValueError('Major arming threshold must exceed the prime threshold.')
     if values['profit_trailing_major_arm_usd'] <= values['profit_trailing_prime_arm_usd']:
         raise ValueError('Major amount threshold must exceed the prime threshold.')
+    if values['profit_trailing_major_min_arm_usd'] <= values['profit_trailing_prime_min_arm_usd']:
+        raise ValueError('Major minimum amount threshold must exceed the prime minimum.')
+    if not 0 < values['profit_trailing_prime_arm_spend_pct'] < values['profit_trailing_major_arm_spend_pct'] <= 1:
+        raise ValueError('Amount arming spend percentages must be ordered and no greater than 100%.')
+    if not 0 < values['profit_trailing_prime_target_fraction'] < values['profit_trailing_major_target_fraction'] <= 1:
+        raise ValueError('Amount arming target fractions must be ordered and no greater than 100%.')
     for tier in ('prime', 'major'):
         if values['profit_trailing_arming_basis']=='atr' and values[f'profit_trailing_{tier}_retreat_atr'] >= values[f'profit_trailing_{tier}_arm_atr']:
             raise ValueError(f'{tier.title()} retreat must be smaller than its arming threshold.')
@@ -127,8 +139,11 @@ def trailing_evidence(trade, position, rate, best_price=None, rules=None, *, ent
     arming_basis=rules['profit_trailing_arming_basis']
     prior=previous_evidence or {}
     same_basis=prior.get('arming_basis','atr')==arming_basis
+    amount_policy_version=int(policy.get('profit_trailing_policy_version') or 1)
+    same_policy_version=int(prior.get('profit_trailing_policy_version') or 1)==amount_policy_version
     # New arming basis starts fresh observations; frozen entry/ATR are retained.
-    if previous_evidence is not None and not same_basis:best_price=None
+    if previous_evidence is not None and (not same_basis or (arming_basis=='amount' and not same_policy_version)):
+        best_price=None
     price = bid if side == 'LONG' else ask
     previous = entry if best_price is None else float(best_price)
     if not math.isfinite(previous) or previous <= 0:
@@ -142,24 +157,87 @@ def trailing_evidence(trade, position, rate, best_price=None, rules=None, *, ent
     pnl = float(pnl) if isinstance(pnl, (int,float)) and not isinstance(pnl,bool) and math.isfinite(pnl) else None
     cash_peak=None
     if arming_basis=='amount':
-        saved=prior.get('peak_profit_usd') if same_basis else None
+        try:
+            config=json.loads(trade.get('config_json') or '{}')
+        except (TypeError,ValueError):
+            config={}
+        execution_config=config.get('execution') if isinstance(config,dict) else None
+        spend_cap=policy.get('max_order_spend_usd') or (execution_config or {}).get('max_order_spend_usd') or 200
+        spend_cap=float(spend_cap)
+        if not math.isfinite(spend_cap) or spend_cap<=0:
+            raise ValueError('Saved order spend cap must be finite and positive.')
+        units=abs(float(trade.get('broker_fill_units') or trade.get('quantity') or position.get('units') or 0))
+        planned_target=policy.get('estimated_net_target_profit')
+        if not isinstance(planned_target,(int,float)) or isinstance(planned_target,bool) or not math.isfinite(planned_target) or planned_target<=0:
+            target_offset=policy.get('target_offset')
+            costs=policy.get('estimated_costs',0)
+            if isinstance(target_offset,(int,float)) and not isinstance(target_offset,bool) and units>0:
+                planned_target=max(0.0,abs(float(target_offset))*units-max(0.0,float(costs or 0)))
+            else:
+                planned_target=None
+        relative_arming=amount_policy_version>=2
+        spend_thresholds={
+            'prime':min(rules['profit_trailing_prime_arm_usd'],spend_cap*rules['profit_trailing_prime_arm_spend_pct']),
+            'major':min(rules['profit_trailing_major_arm_usd'],spend_cap*rules['profit_trailing_major_arm_spend_pct']),
+        }
+        effective_thresholds=(
+            {tier:max(rules[f'profit_trailing_{tier}_min_arm_usd'],
+                      min(spend_thresholds[tier],planned_target*rules[f'profit_trailing_{tier}_target_fraction']))
+             if planned_target is not None else spend_thresholds[tier] for tier in ('prime','major')}
+            if relative_arming else
+            {tier:rules[f'profit_trailing_{tier}_arm_usd'] for tier in ('prime','major')})
+        saved=prior.get('peak_profit_usd') if same_basis and same_policy_version else None
         saved=float(saved) if isinstance(saved,(int,float)) and not isinstance(saved,bool) and math.isfinite(saved) else 0.0
         cash_peak=max(0.0,saved,pnl if pnl is not None else 0.0)
-        tier=('major' if cash_peak>rules['profit_trailing_major_arm_usd']+1e-9 else
-              'prime' if cash_peak>rules['profit_trailing_prime_arm_usd']+1e-9 else 'tracking')
+        prior_tier=prior.get('armed_tier') or prior.get('tier')
+        tier=(prior_tier if relative_arming and same_basis and same_policy_version and
+              prior_tier in ('prime','major') else 'tracking')
+        previous_tier=tier
+        # A saved peak is evidence, not an arming event. A tier can only be
+        # entered or upgraded while the currently observed P/L is positive and
+        # strictly above its active threshold.
+        if relative_arming and pnl is not None and pnl>effective_thresholds['major']+1e-9:
+            tier='major'
+        elif relative_arming and tier=='tracking' and pnl is not None and pnl>effective_thresholds['prime']+1e-9:
+            tier='prime'
+        newly_armed=tier!=previous_tier
+        armed_at=(now.isoformat() if newly_armed else prior.get('armed_at')) if tier!='tracking' else None
+        armed_profit=(pnl if newly_armed else prior.get('armed_profit_usd')) if tier!='tracking' else None
     else:
         tier = ('major' if peak > rules['profit_trailing_major_arm_atr']+1e-9 else
                 'prime' if peak > rules['profit_trailing_prime_arm_atr']+1e-9 else 'tracking')
     allowed_retreat = rules[f'profit_trailing_{tier}_retreat_atr'] if tier != 'tracking' else None
     trigger = best-sign*allowed_retreat*atr if allowed_retreat is not None else None
-    return dict(basis=TRAILING_BASIS, arming_basis=arming_basis, peak_profit_usd=cash_peak,
+    protected_floor = None
+    if trigger is not None and policy.get('protection_policy_version')==1:
+        units=abs(float(trade.get('broker_fill_units') or trade.get('quantity') or position.get('units') or 0))
+        if units<=0: raise ValueError('Profit floor requires actual filled units')
+        costs=float(policy.get('profit_protection_costs') or 0)
+        floor=max(1.,float((rules or {}).get('profit_exit_min_net_usd',1)))
+        if not math.isfinite(costs) or costs<0: raise ValueError('Invalid profit protection costs')
+        protected_floor=entry+sign*(costs+floor)/units
+        trigger=max(trigger,protected_floor) if sign==1 else min(trigger,protected_floor)
+        # Keep the effective retreat consistent with the tighter net-profit stop.
+        allowed_retreat=max(0.,sign*(best-trigger)/atr)
+        retreat=sign*(best-price)/atr
+    result=dict(basis=TRAILING_BASIS, arming_basis=arming_basis, peak_profit_usd=cash_peak,
         arming_available=arming_basis=='atr' or pnl is not None or (cash_peak or 0)>0,
         side=side, entry_price=entry, entry_atr=atr,
         current_price=price, best_price=best, peak_movement_atr=peak,
         current_movement_atr=progress, retreat_atr=retreat, allowed_retreat_atr=allowed_retreat,
-        trigger_price=trigger, tier=tier, rules=rules, profit_usd=pnl,
+        trigger_price=trigger, protected_profit_floor_price=protected_floor, tier=tier, rules=rules, profit_usd=pnl,
         quote_basis='bid' if side == 'LONG' else 'ask',quote_checked_at=now.isoformat(),
-        close_due=allowed_retreat is not None and retreat+1e-9 >= allowed_retreat)
+        close_due=allowed_retreat is not None and not (arming_basis=='amount' and newly_armed) and ((price<=trigger+1e-9) if sign==1 else (price>=trigger-1e-9)))
+    if arming_basis=='amount':
+        result.update(max_order_spend_usd=spend_cap,planned_net_target_profit_usd=planned_target,
+            spend_relative_arm_usd=spend_thresholds,effective_arm_usd=effective_thresholds,
+            profit_trailing_policy_version=2 if relative_arming else 1,
+            relative_arming_enabled=relative_arming,legacy_trade_exempt=not relative_arming,
+            arming_eligible=relative_arming,armed_tier=tier if tier!='tracking' else None,
+            armed_at=armed_at,armed_profit_usd=armed_profit,newly_armed=newly_armed,
+            arming_formula=('max(minimum USD floor, min(configured USD ceiling, order spend cap × spend percentage, planned net target × target fraction))'
+                            if relative_arming else 'legacy configured USD threshold'))
+    return result
 
 
 def observe_trailing_profit(conn, trade, position, rate, now, rules=None, *, peak_only=False):

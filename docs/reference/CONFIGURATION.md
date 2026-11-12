@@ -159,7 +159,7 @@ comparison or existing broker protection.
 |---|---|---|
 | `max_target_atr_multiple` | `3.0` | Initial directional target ceiling, before support/resistance caps. Initial distance is the smaller of this and stop ATR × target reward/risk. |
 | `shadow_tracking_enabled` | `true` | Enroll new approved directional fills. Existing comparisons continue when enrollment is disabled. |
-| `shadow_stop_atr_multiples` | `[2, 3]` | Alternative stop distances; quantity is reduced for wider stops to preserve initial stop risk. |
+| `shadow_stop_atr_multiples` | `[2, 3]` | Alternative stop distances compared with the 1.5 ATR production baseline; quantity is reduced for wider stops to preserve initial stop risk. |
 | `shadow_target_atr_multiples` | `[1, 2]` | Alternative target distances before saved entry-time structure caps. |
 | `shadow_horizons_hours` | `[168, 336]` | Additional calendar holding limits; production holding time is always included. |
 
@@ -436,9 +436,17 @@ and the demo validation required before activation.
 ### Profit protection arming (30 October 2026)
 
 Position Manager now offers `profit_trailing_arming_basis`: `amount` (default)
-or `atr`. Amount thresholds are `profit_trailing_prime_arm_usd=10` and
-`profit_trailing_major_arm_usd=20`; arming requires strictly exceeding the chosen
-threshold. ATR remains an alternative using 0.5 / 1 entry ATR. Retreat distances
+or `atr`. The effective amount threshold is the minimum of the configured USD
+ceiling, a saved-spend-cap percentage (5% prime / 10% major), and a planned-net-
+target fraction (50% prime / 80% major). Thus a $200 plan has $10 / $20 spend-
+relative ceilings, but a $6 planned target arms at $3 / $4.80. Arming requires
+strictly exceeding the effective threshold and has $2 / $4 minimum floors.
+Relative arming applies only to version-2 entry policies and requires a current
+positive P/L crossing; historical peaks cannot retroactively arm legacy trades.
+Legacy amount-mode trades are exempt from trailing arming/closure and retain
+their existing broker SL/TP protection.
+ATR remains an alternative using
+0.5 / 1 entry ATR. Retreat distances
 remain 0.15 / 0.25 ATR in either mode. All thresholds are configurable; major
 must exceed prime. These are alternative arming modes, not AND conditions.
 Existing broker mode and scan interval are preserved. Broker P/L already reflects

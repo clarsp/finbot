@@ -141,7 +141,10 @@ DEFAULT_AGENT_RULES: Dict[str, Dict[str, Any]] = {
         "max_stressed_loss_pct": 0.10,
         "sector_exposure_enabled": False,
         "max_sector_exposure_pct": 0.35,
-        "stop_atr_multiple": 2.0,
+        "stop_atr_multiple": 1.5,
+        "max_planned_loss_spend_pct": 0.10,
+        "max_planned_loss_margin_pct": 0.10,
+        "protection_slippage_bps": 10.0,
         "target_reward_risk": 1.5,
         "max_target_atr_multiple": 3.0,
         "shadow_tracking_enabled": True,
@@ -152,14 +155,14 @@ DEFAULT_AGENT_RULES: Dict[str, Dict[str, Any]] = {
         "structure_target_mode": "range_boundary",
         "structure_range_months": 1,
         "structure_range_weeks": 4,
-        "minimum_reward_risk": 0.0,
+        "minimum_reward_risk": 1.0,
         "news_max_hold_hours": 48.0,
         "mean_reversion_max_hold_hours": 24.0,
         "estimated_roundtrip_cost_bps": 10.0,
         "estimated_financing_annual_pct": 8.0,
     },
     "execution": {"enabled": True, "status": "idle", "paper_trading_only": True, "max_trade_value": 2500, "max_trades_per_cycle": 2, "allowed_side": ["LONG", "SHORT"], "max_order_units": 5.0, "max_order_spend_usd": 200.0, "analysis_retention_days": 3, "analysis_archive_retention_days": 7, "operational_history_retention_days": 3, "max_research_age_hours": 24.0},
-    "position_manager": {**position_policy.TRAILING_DEFAULTS, "profit_trailing_mode": "scheduled", "profit_trailing_enabled": False, "profit_review_exits_enabled": True, "profit_exit_min_net_usd": 1.0, "profit_exit_min_margin_pct": 0.5, "profit_exit_slippage_bps": 10.0, "pending_entry_max_minutes": 60.0, "recovery_max_attempts": 3, "recovery_initial_check_seconds": 60, "recovery_max_check_seconds": 900, "recovery_escalate_hours": 2.0, "enabled": True, "status": "idle"},
+    "position_manager": {"enforce_cost_inclusive_protection": False,**position_policy.TRAILING_DEFAULTS, "profit_trailing_mode": "scheduled", "profit_trailing_enabled": False, "profit_review_exits_enabled": True, "profit_exit_min_net_usd": 1.0, "profit_exit_min_margin_pct": 0.5, "profit_exit_slippage_bps": 10.0, "pending_entry_max_minutes": 60.0, "recovery_max_attempts": 3, "recovery_initial_check_seconds": 60, "recovery_max_check_seconds": 900, "recovery_escalate_hours": 2.0, "enabled": True, "status": "idle"},
     "performance_analyst": {"enabled": True, "status": "idle", "minimum_closed_positions": 20},
 }
 
@@ -1513,6 +1516,11 @@ def update_agent_rules(agent_name: str, new_rules: Dict[str, Any]) -> Dict[str, 
         update_agent_rules('position_manager', recovery_rules)
         new_rules = {k:v for k,v in new_rules.items() if not k.startswith('recovery_')}
         if not new_rules:return get_agent_rules()['position_manager']
+    if 'enforce_cost_inclusive_protection' in new_rules:
+        if not isinstance(new_rules['enforce_cost_inclusive_protection'],bool):
+            raise ValueError('Protection enforcement must be true or false.')
+        if new_rules['enforce_cost_inclusive_protection']:
+            raise ValueError('Held-position cost protection is retired; cost-inclusive limits apply only before new entries.')
     if agent_name == 'position_manager' and new_rules.get('enabled') is False:
         raise ValueError('Position Manager cannot be disabled while broker safety maintenance is required.')
     if agent_name == 'performance_analyst' and 'minimum_closed_positions' in new_rules:
@@ -1527,7 +1535,7 @@ def update_agent_rules(agent_name: str, new_rules: Dict[str, Any]) -> Dict[str, 
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             if not math.isfinite(float(value)):
                 raise ValueError(f"{key} must be finite.")
-            if key in {"max_order_units", "max_order_spend_usd", "analysis_retention_days", "analysis_archive_retention_days", "operational_history_retention_days", "max_research_age_hours", "stop_atr_multiple", "target_reward_risk", "max_target_atr_multiple", "max_open_positions", "risk_per_trade_pct", "max_total_risk_pct", "max_gross_exposure_pct", "max_single_position_exposure_pct", "max_stressed_loss_pct", "max_sector_exposure_pct", "news_max_hold_hours", "mean_reversion_max_hold_hours", "conditional_mean_reversion_min_atr_multiple", "conditional_mean_reversion_confirmation_atr", "conditional_mean_reversion_stop_cushion_atr"} and float(value) <= 0:
+            if key in {"max_order_units", "max_order_spend_usd", "analysis_retention_days", "analysis_archive_retention_days", "operational_history_retention_days", "max_research_age_hours", "stop_atr_multiple", "target_reward_risk", "max_target_atr_multiple", "max_open_positions", "risk_per_trade_pct", "max_total_risk_pct", "max_gross_exposure_pct", "max_single_position_exposure_pct", "max_stressed_loss_pct", "max_sector_exposure_pct", "max_planned_loss_spend_pct", "news_max_hold_hours", "mean_reversion_max_hold_hours", "conditional_mean_reversion_min_atr_multiple", "conditional_mean_reversion_confirmation_atr", "conditional_mean_reversion_stop_cushion_atr"} and float(value) <= 0:
                 raise ValueError(f"{key} must be greater than zero.")
             if key in {"minimum_reward_risk", "stress_gap_pct", "estimated_roundtrip_cost_bps", "estimated_financing_annual_pct"} and float(value) < 0:
                 raise ValueError(f"{key} cannot be negative.")
@@ -1550,6 +1558,16 @@ def update_agent_rules(agent_name: str, new_rules: Dict[str, Any]) -> Dict[str, 
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
                 raise ValueError(f'{key} must be numeric between {low} and {high}.')
     if agent_name == "risk_manager":
+        for key in ('max_planned_loss_margin_pct',):
+            value=merged.get(key,.10)
+            if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not 0<value<=1:
+                raise ValueError('Maximum loss / actual margin must be between 0% and 100%.')
+        reserve=merged.get('protection_slippage_bps',10)
+        if isinstance(reserve,bool) or not isinstance(reserve,(int,float)) or not math.isfinite(reserve) or reserve<0:
+            raise ValueError('Protection slippage reserve must be finite and nonnegative.')
+        planned_loss_pct = merged.get('max_planned_loss_spend_pct')
+        if isinstance(planned_loss_pct, bool) or not isinstance(planned_loss_pct, (int, float)) or not 0 < planned_loss_pct <= 1:
+            raise ValueError('Maximum planned loss must be greater than 0% and at most 100% of the order spend cap.')
         value = merged.get('max_target_atr_multiple')
         if isinstance(value, bool) or not isinstance(value, (int,float)) or not math.isfinite(value) or value <= 0:
             raise ValueError('max_target_atr_multiple must be finite and positive.')
@@ -3820,6 +3838,31 @@ def evaluate_strategist_gate(
             rejection_reasons.append(f"Entry deferred during the first {int(rules.get('avoid_opening_minutes',15))} regular-session minutes; opening structure is incomplete.")
         if remaining is not None and float(remaining) < float(rules.get("minimum_session_remaining_minutes", 30)):
             rejection_reasons.append(f"Entry deferred with only {float(remaining):.0f} session minutes remaining; insufficient time for the intraday thesis.")
+    # Fresh, completed intraday evidence can veto an entry when the tape is
+    # strongly moving the other way. It cannot reverse the order direction:
+    # conflicting daily/news and intraday evidence is a defer/reject decision.
+    if volume_confirmation.get('intraday_confirmation_applied'):
+        expected_opposition = 'bearish' if proposed_position == 'LONG' else 'bullish'
+        opposition_votes = [
+            intraday.get('intraday_structure_state') == expected_opposition,
+            intraday.get('vwap_slope') == ('falling' if expected_opposition == 'bearish' else 'rising'),
+            (float(intraday['ema9']) < float(intraday['ema20'])) if expected_opposition == 'bearish' else
+            (float(intraday['ema9']) > float(intraday['ema20'])),
+            (float(intraday['last']) < float(intraday['vwap'])) if expected_opposition == 'bearish' else
+            (float(intraday['last']) > float(intraday['vwap'])),
+        ]
+        opening_boundary = intraday.get('opening_range_low' if expected_opposition == 'bearish' else 'opening_range_high')
+        if opening_boundary is not None:
+            opposition_votes.append(
+                float(intraday['last']) < float(opening_boundary) if expected_opposition == 'bearish'
+                else float(intraday['last']) > float(opening_boundary))
+        opposing_count = sum(opposition_votes)
+        if opposing_count >= 3 and opposing_count / len(opposition_votes) >= .75:
+            rejection_reasons.append(
+                f"Entry deferred: fresh intraday tape is strongly {expected_opposition} "
+                f"({opposing_count}/{len(opposition_votes)} structure, VWAP, EMA and opening-range signals) "
+                f"and opposes the proposed {proposed_position}."
+            )
     short_term_state = str(daily_trend.get("short_term_trend_state") or "unknown").lower()
     expected_short_term = "bullish" if proposed_position == "LONG" else "bearish"
     short_term_alignment = ("unavailable" if short_term_state not in {"bullish", "bearish", "mixed"}
@@ -5186,11 +5229,17 @@ async def _place_analysis_candidate_demo_order_once(trade_id: int, refresh_budge
         risk["estimated_net_target_profit"] -= opening_cost
         if risk["estimated_net_target_profit"] <= 0 or risk["estimated_net_target_profit"] / risk["planned_stop_risk"] < float(get_agent_rules()["risk_manager"].get("minimum_reward_risk", 0)):
             raise ValueError("Broker costs leave insufficient net target payoff or net reward/risk.")
+    total_loss = risk['planned_stop_risk'] + risk['estimated_costs']
+    risk_rules_now=get_agent_rules()['risk_manager']
+    final_budget=min(float(get_agent_rules()['execution']['max_order_spend_usd'])*float(risk_rules_now.get('max_planned_loss_spend_pct',.1)),
+                     units*float(entry)/leverage*float(risk_rules_now.get('max_planned_loss_margin_pct',.1)))
+    if total_loss>final_budget+1e-6 or risk['estimated_net_target_profit']<=0 or risk['estimated_net_target_profit']+1e-6<float(risk_rules_now.get('minimum_reward_risk',1))*total_loss:
+        raise ValueError('Final broker costs violate the cost-inclusive loss budget or minimum net reward/risk; no order submitted.')
     if risk.get("economic_gate"):
         gate = risk["economic_gate"]
         gate.update(actual_units=units, estimated_cost_per_unit=risk["estimated_costs"]/units,
                     net_reward_per_unit=risk["estimated_net_target_profit"]/units,
-                    net_reward_risk=risk["estimated_net_target_profit"]/risk["planned_stop_risk"],
+                    net_reward_risk=risk["estimated_net_target_profit"]/total_loss,
                     estimated_gross_target_profit=risk["estimated_net_target_profit"]+risk["estimated_costs"],
                     estimated_net_target_profit=risk["estimated_net_target_profit"],
                     planned_stop_loss_before_costs=risk["planned_stop_risk"],
@@ -5218,6 +5267,12 @@ async def _place_analysis_candidate_demo_order_once(trade_id: int, refresh_budge
               "holding_hours": risk["holding_hours"],
               **position_timing.timing_fields(risk["holding_hours"],risk.get("forecast_horizon_hours")), "sizing": risk["sizing"],
               "estimated_costs": risk["estimated_costs"], "cost_assumptions": risk.get("cost_assumptions", {}), "atr14": atr14,
+              "estimated_net_target_profit": risk["estimated_net_target_profit"],
+              "planned_stop_risk": risk["planned_stop_risk"],
+              "max_order_spend_usd": float(get_agent_rules()["execution"]["max_order_spend_usd"]),
+              "profit_trailing_policy_version": 2,
+              "protection_policy_version": 1,
+              "profit_protection_costs": risk["estimated_costs"],
               "broker_cost_evidence": cost_evidence,
               "market_session_context": market_session_context,
               "requested_entry": entry, "stop_offset": risk["proposed_stop"]-entry,

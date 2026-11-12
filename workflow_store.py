@@ -252,15 +252,17 @@ def record_snapshot(conn, account, positions, benchmark=None):
 
 
 def broker_performance(conn):
+    import analysis_scope
     snapshots = [dict(row) for row in conn.execute("SELECT id,created_at,equity,cash,benchmark FROM broker_snapshots ORDER BY id")]
-    closed = [dict(row) for row in conn.execute("SELECT position_id,net_profit,fees FROM broker_closed_positions")]
+    closed = analysis_scope.ledger(conn,"position_id,net_profit,fees")
     result = {"status": "inconclusive", "reason": "Cash-flow history and independent forward outcomes are not fully verified.",
               "snapshot_count": len(snapshots), "closed_positions": len(closed),
               "reported_closed_net_profit": sum(r["net_profit"] or 0 for r in closed),
               "reported_closed_fees": sum(r["fees"] or 0 for r in closed),
               "fees_complete": bool(closed) and all(r["fees"] is not None for r in closed)}
     groups = {}
-    for row in conn.execute("SELECT t.strategy_version,t.policy_json,h.net_profit FROM trades t JOIN broker_closed_positions h ON h.position_id=t.broker_position_id WHERE h.net_profit IS NOT NULL"):
+    for row in conn.execute("SELECT t.id,t.broker_position_id,t.strategy_version,t.policy_json,h.net_profit FROM trades t JOIN broker_closed_positions h ON h.position_id=t.broker_position_id WHERE h.net_profit IS NOT NULL"):
+        if analysis_scope.excluded(dict(row),analysis_scope.exclusions(conn)):continue
         policy = json.loads(row["policy_json"] or "{}")
         kind = "saved_fixture_test" if policy.get("test_workflow_id") else policy.get("framework", "legacy")
         key = f"{row['strategy_version'] or 'legacy'} / {kind}"

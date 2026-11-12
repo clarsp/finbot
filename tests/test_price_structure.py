@@ -17,7 +17,7 @@ class StructureTests(unittest.TestCase):
                 leverage=leverage,positions=[],risk_rules={'minimum_reward_risk':1},execution_rules={},
                 structure={'available':True,'resistance':[{'low':102,'high':102.2}]})
             self.assertTrue(result['execution_reasons'])
-            self.assertEqual(result['proposed_stop'],96)
+            self.assertEqual(result['proposed_stop'],97)
 
     def test_zone_containing_entry_blocks_trade(self):
         target,_=structure_target('LONG',100,106,2,
@@ -135,7 +135,7 @@ class PositivePayoffTests(unittest.TestCase):
                 structure={'available':True,**zone})
             self.assertTrue(result['economic_gate']['passed'])
             self.assertLess(result['economic_gate']['net_reward_risk'],1)
-            self.assertEqual(abs(result['proposed_stop']-100),4)
+            self.assertEqual(abs(result['proposed_stop']-100),3)
 
     def test_zero_threshold_still_blocks_negative_net_payoff(self):
         result=size_order(side='LONG',entry=100,atr=2,equity=10000,cash=10000,

@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import hashlib
 import json
+import analysis_scope
 import math
 
 VERSION = 'post-trade-v1'
@@ -97,7 +98,7 @@ def build_evidence(conn, start, end, minimum_sample=20):
         pid=str(trade.get('broker_position_id') or '').removesuffix('.0')
         if pid:by_position.setdefault(pid,trade)
     outcomes=[];cumulative=[];missing_pnl=0
-    for row in conn.execute('SELECT * FROM broker_closed_positions'):
+    for row in analysis_scope.ledger(conn):
         closed=stamp(row['closed_at'])
         if closed is None or closed>=end:continue
         net=number(row['net_profit'])
@@ -188,4 +189,5 @@ class PerformanceAnalystAgent:
 
 
 def list_reviews(conn, limit=30):
-    return [{**dict(r),'evidence':json.loads(r['evidence'])} for r in conn.execute('SELECT * FROM performance_reviews ORDER BY id DESC LIMIT ?',(limit,))]
+    scope=analysis_scope.exclusions(conn)
+    return [analysis_scope.adjust_review(conn,{**dict(r),'evidence':json.loads(r['evidence'])},scope) for r in conn.execute('SELECT * FROM performance_reviews ORDER BY id DESC LIMIT ?',(limit,))]

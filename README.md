@@ -6,7 +6,7 @@ Finbot pursues positive **net returns** through news research, explicit strategy
 
 The active eToro workflow discovers companies from Yahoo news/screens, enriches them with company fundamentals, asks OpenAI for evidence-based research, and runs the Strategist, Risk Manager, and Execution gates. It supports positive-news LONG trades, negative-news SHORT trades, and a separate measured conditional mean reversion track. An actual rejection stops that candidate; unavailable optional data is recorded separately from execution eligibility.
 
-After submission, **Position Manager** owns fill confirmation, protection, reconciliation, recovery, exits and shadow observations. Existing positions are adopted without changing their saved policies. **Performance Analyst** produces advisory daily/weekly outcome reviews from local broker evidence; it does not change trading settings. Use Position management and Performance reviews in the dashboard; expand the lifecycle chart to inspect Position Manager steps.
+After submission, **Position Manager** owns fill confirmation, protection, reconciliation, recovery, exits and shadow observations. Original entry evidence is retained. Cost-inclusive risk limits gate new entries; they are not retrospectively applied to close held positions. **Performance Analyst** produces advisory daily/weekly outcome reviews from local broker evidence; it does not change trading settings. Use Position management and Performance reviews in the dashboard; expand the lifecycle chart to inspect Position Manager steps.
 
 Fresh temporary dips/rallies can qualify for measured reversals in mixed daily
 trends at half risk. Confirmed two-bar range breakouts have a separate
@@ -177,3 +177,22 @@ moves, five-session average slope, recent high/low ranges and completed weekly
 closes. Clear recent direction leads entry bias; fundamentals remain context,
 news/trend disagreement needs price/volume confirmation, and countertrend entries
 need a measured reversal. See [recent trend rules](docs/reference/LOCAL_MVP.md#recent-price-direction--3-november-2026).
+
+
+Cost-inclusive protection applies to new demo entries: planned loss including estimated costs and a slippage reserve
+must fit both 10% of the configured spend cap and 10% of actual margin. Minimum
+net reward/risk is 1:1. Stops are not squeezed to force a candidate to pass.
+The 11 November retrospective held-position rollout was reverted after it caused
+premature losing exits; held positions retain their entry-time protection and
+normal Position Manager rules.
+
+
+Analysis exclusions are stored explicitly in `app_settings.analysis_exclusions`.
+They apply consistently to realized outcome reports, saved performance-review
+projections, cumulative statistics and reporting exports. The original broker
+ledger, account equity/cash snapshots, and saved review evidence remain intact.
+A removed lifecycle cannot return to analytics through an archived copy or a
+broker-history refresh. After changing exclusions, run
+`/app/.venv/bin/python scripts/refresh_analysis_reviews.py` inside the active
+container to refresh historical review partitions using the signed importer.
+The refresh preserves unrelated historical parts and annotates adjusted reviews.

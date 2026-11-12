@@ -98,6 +98,7 @@ def compact_evidence(value, budget=12000):
 def build_snapshot(database, *, source_id='finbot/shared-demo', profile_id=1, now=None,
                    periods=None, include_archived=True):
     from reporting_partitions import full_clean
+    import analysis_scope
     if profile_id!=1:raise ValueError('Finbot currently has one active reporting runtime; export only profile 1.')
     now=now or datetime.now(timezone.utc)
     c=sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True,timeout=30);c.row_factory=sqlite3.Row
@@ -125,7 +126,8 @@ def build_snapshot(database, *, source_id='finbot/shared-demo', profile_id=1, no
             protected.update(int(r[0]) for r in c.execute("SELECT DISTINCT trade_id FROM trade_events WHERE stage='execution' AND decision IN ('submitted','executed','uncertain')"))
             for row in c.execute("SELECT trade_id,stage,decision,details FROM trade_events WHERE stage='execution' AND julianday(created_at)<julianday(?)",(cutoff,)):
                 if execution_evidence([dict(row)]):protected.add(int(row['trade_id']))
-        all_trades={int(t['id']):t for t in rows('trades') if int(t.get('trading_profile_id') or 1)==profile_id and retain_trade(t,cutoff,protected)}
+        scope=analysis_scope.exclusions(c)
+        all_trades={int(t['id']):t for t in rows('trades') if not analysis_scope.excluded(t,scope) and int(t.get('trading_profile_id') or 1)==profile_id and retain_trade(t,cutoff,protected)}
         trades={tid:t for tid,t in all_trades.items() if allowed(t.get('created_at'))}
         events=[]
         if include_archived and 'archived_analysis' in tables:
@@ -134,7 +136,7 @@ def build_snapshot(database, *, source_id='finbot/shared-demo', profile_id=1, no
                 if not inflater.eof:raise ValueError('Archived analysis exceeds reporting safety limit.')
                 archive=json.loads(data);t=archive['trade']
                 archive_events=[e for e in archive['events'] if allowed(e.get('created_at'))]
-                if int(t.get('trading_profile_id') or 1)==profile_id and retain_trade(t,cutoff,protected,archive['events']) and (allowed(t.get('created_at')) or archive_events):
+                if not analysis_scope.excluded(t,scope) and int(t.get('trading_profile_id') or 1)==profile_id and retain_trade(t,cutoff,protected,archive['events']) and (allowed(t.get('created_at')) or archive_events):
                     trades[int(t['id'])]={**t,'reporting_archived':True};events.extend(archive_events)
         ids=set(all_trades)
         if 'trade_events' in tables:
@@ -180,7 +182,8 @@ def build_snapshot(database, *, source_id='finbot/shared-demo', profile_id=1, no
             output['agent_events'].append(full_clean({**{k:row.get(k) for k in ('id','agent_name','status','action','message','decision')},'created_at':timestamp(row.get('created_at'))}))
         for row in rows('performance_reviews'):
             if not allowed(row.get('created_at')):continue
-            output['performance_reviews'].append(full_clean({**row,'created_at':timestamp(row.get('created_at')),'evidence':parsed(row.get('evidence'))}))
+            review={**row,'created_at':timestamp(row.get('created_at')),'evidence':parsed(row.get('evidence'))}
+            output['performance_reviews'].append(full_clean(analysis_scope.adjust_review(c,review,scope)))
         for row in rows('broker_snapshots',('id','equity','cash','benchmark','created_at')):
             if not allowed(row.get('created_at')):continue
             # Raw account/portfolio responses are deliberately excluded.

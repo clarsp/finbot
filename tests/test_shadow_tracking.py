@@ -165,7 +165,7 @@ class WorkflowTests(unittest.TestCase):
             positions=[],risk_rules=rules,execution_rules=self.rules['execution'])
         self.assertEqual(r['proposed_take_profit'],105)
         self.assertEqual(r['protection']['target_atr_multiple'],2.5)
-        self.assertEqual(r['proposed_stop'],96)
+        self.assertEqual(r['proposed_stop'],97)
 
 class ViewTests(unittest.TestCase):
     setUp=fixtures.DatabaseTests.setUp

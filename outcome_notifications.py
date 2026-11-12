@@ -9,6 +9,7 @@ import hashlib
 import html
 import io
 import json
+import analysis_scope
 import math
 import smtplib
 from zoneinfo import ZoneInfo
@@ -98,7 +99,8 @@ def closure_reason(conn, trade, broker, closed):
                 else:
                     detail=f"{str(evidence.get('tier') or 'Unknown').title()} tier; peak USD {evidence.get('peak_profit_usd','unavailable')}; profit at close check USD {evidence.get('profit_usd','unavailable')}; decline USD {evidence.get('drawdown_usd','unavailable')}; trigger profit USD {evidence.get('trigger_profit_usd','unavailable')}."
             else:
-                label={'stop_level_observed':'Stop-loss level observed',
+                label={'risk_protection:policy_breach':'Risk protection: cost-inclusive policy breach',
+                       'stop_level_observed':'Stop-loss level observed',
                        'take_profit_level_observed':'Take-profit level observed',
                        'profit_review:structural_news_invalidated_thesis':'News invalidated the thesis',
                        'profit_review:actual_fill_exceeded_configured_units_or_spend_cap':'Fill exceeded the configured size/spend cap',
@@ -116,7 +118,7 @@ def closed_outcomes(conn, start=None, end=None, include_undated=False):
         trade = dict(raw)
         trades.setdefault(pid(trade['broker_position_id']), trade)
     unique = {}
-    for raw in conn.execute('SELECT * FROM broker_closed_positions'):
+    for raw in analysis_scope.ledger(conn):
         row = dict(raw)
         key = pid(row['position_id'])
         # Prefer a known P/L if legacy identifier spellings collide.

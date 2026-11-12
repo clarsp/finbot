@@ -264,6 +264,18 @@ class RecoveryManager:
             if not await self.authorize_native_protection(action,trade,adapter):
                 self.finish(action,'SUPERSEDED','Native trailing update withheld by fresh identity, mode or price check.')
                 return {'withheld':True,'recovery_state':'SUPERSEDED'}
+        if action['kind']=='close' and action['payload'].get('reason','').startswith('risk_protection:'):
+            verdict=await self.authorize_risk_close(action,trade,adapter)
+            if verdict is None:
+                self.update(action,next_check_at=now+60)
+                return {'withheld':True,'reason':'fresh_risk_evidence_unavailable'}
+            if not verdict:
+                self.finish(action,'SUPERSEDED','Fresh risk review passes; closure no longer required.')
+                c=self.connect()
+                try:
+                    c.execute("UPDATE trades SET status='OPEN' WHERE id=? AND status='EXIT_PENDING'",(trade['id'],));c.commit()
+                finally:c.close()
+                return {'withheld':True,'recovery_state':'SUPERSEDED'}
         if action['kind']=='close' and action['payload'].get('reason','').startswith('profit_trailing:'):
             if not await self.authorize_trailing_close(action, trade, adapter):
                 self.finish(action, 'SUPERSEDED', 'Profit trailing close withheld: fresh position no longer meets the drawdown trigger.')
@@ -361,6 +373,12 @@ class RecoveryManager:
         except Exception as error:
             self.update(action,evidence={'native_guard_unavailable':type(error).__name__})
             return False
+
+    async def authorize_risk_close(self,action,trade,adapter):
+        # Retired after the demo rollout showed that applying current entry
+        # economics retrospectively defeats the held-position strategy. This
+        # also safely supersedes any durable close intent left by that rollout.
+        return False
 
     async def authorize_trailing_close(self, action, trade, adapter):
         """Revalidate identity and entry-ATR price retreat before every close attempt."""

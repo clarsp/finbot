@@ -21,10 +21,10 @@ class RangeWorkflowTests(unittest.TestCase):
             execution_rules=self.rules['execution'],structure=structure)
         self.assertEqual(result['proposed_take_profit'],48)
         self.assertEqual(result['protection']['target_selection']['mode'],'range_boundary')
-        self.assertEqual(result['proposed_stop'],17)
+        self.assertEqual(result['proposed_stop'],22)
         import shadow_tracking as shadow
         policy=dict(framework='DIRECTIONAL_NEWS',atr14=10,requested_entry=37,holding_hours=48,
-            stop_offset=-20,target_offset=11,target_selection=result['protection']['target_selection'],
+            stop_offset=-15,target_offset=11,target_selection=result['protection']['target_selection'],
             cost_assumptions=result['cost_assumptions'])
         plan=shadow.build_plan(self.rules['risk_manager'],{**result,'decision':'accepted','execution_ready':True},policy,'1')
         tid=self.trade();t=self.row(tid);t['policy_json']=json.dumps({'shadow_plan':plan})

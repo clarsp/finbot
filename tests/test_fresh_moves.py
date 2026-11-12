@@ -38,8 +38,8 @@ class FreshMoveTests(unittest.TestCase):
                 leverage=2,positions=[],risk_rules={},execution_rules={},setup=setup,structure=structure())
             self.assertEqual(r['protection']['framework'],'NEWS_BREAKOUT_CONTINUATION')
             self.assertFalse(r['execution_reasons'],r['execution_reasons'])
-            self.assertEqual(r['proposed_take_profit'],110 if side=='LONG' else 90)
-            self.assertEqual(abs(r['proposed_stop']-c['price']),4)
+            self.assertEqual(r['proposed_take_profit'],108.5 if side=='LONG' else 91.5)
+            self.assertEqual(abs(r['proposed_stop']-c['price']),3)
 
     def test_unconfirmed_breakouts_stay_blocked_without_wrong_side_targets(self):
         for side in ['LONG','SHORT']:
@@ -157,7 +157,7 @@ class FreshMoveWorkflowTests(unittest.TestCase):
                 asyncio.run(app.place_analysis_candidate_demo_order(tid))
             payload=self.submit.call_args.args[0]
             self.assertEqual(payload['side'],side)
-            self.assertEqual(payload['take_profit_price'],110 if side=='LONG' else 90)
+            self.assertEqual(payload['take_profit_price'],108.5 if side=='LONG' else 91.5)
             self.assertEqual(json.loads(self.row(tid)['policy_json'])['framework'],'NEWS_BREAKOUT_CONTINUATION')
             self.update(tid,status='CLOSED')
 
@@ -175,7 +175,7 @@ class FreshMoveWorkflowTests(unittest.TestCase):
             asyncio.run(app.place_analysis_candidate_demo_order(tid))
         self.assertEqual(self.submit.await_count,1)
         order=self.submit.call_args.args[0]
-        self.assertEqual(order['stop_loss_price'],100)
-        self.assertEqual(order['take_profit_price'],110)
+        self.assertEqual(order['stop_loss_price'],101)
+        self.assertEqual(order['take_profit_price'],108.5)
         self.assertLessEqual(order['units']*104/order['leverage'],200)
         self.assertEqual(len(calls),2)

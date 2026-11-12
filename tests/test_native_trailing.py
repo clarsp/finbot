@@ -17,7 +17,7 @@ class NativeTrailingTests(unittest.TestCase):
 
     def prime(self,side='LONG',price=103):
         self.t['side']=side;self.p['side']=side
-        self.t['policy_json']=json.dumps({'atr14':4})
+        self.t['policy_json']=json.dumps({'atr14':4,'profit_trailing_policy_version':2})
         self.update(self.tid,side=side,policy_json=self.t['policy_json'])
         self.p.update(stop_loss_price=95 if side=='LONG' else 105,take_profit_price=110 if side=='LONG' else 90)
         self.t.update(stop_loss_price=self.p['stop_loss_price'],take_profit_price=self.p['take_profit_price'])

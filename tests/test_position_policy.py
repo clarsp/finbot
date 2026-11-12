@@ -132,6 +132,9 @@ class AmountArmingTests(unittest.TestCase):
     def setUp(self):
         ProfitTrailingTests.setUp(self)
         self.rules={}
+        policy=json.loads(self.t['policy_json'])
+        policy['profit_trailing_policy_version']=2
+        self.t['policy_json']=json.dumps(policy)
 
     # Reuse the fixture; the separate suite above explicitly covers ATR mode.
     def observe(self,price,now,rules=None):
@@ -146,6 +149,69 @@ class AmountArmingTests(unittest.TestCase):
         for now,pnl,tier in [(0,10,'tracking'),(1800,10.01,'prime'),(3600,20,'prime'),(5400,20.01,'major')]:
             self.assertEqual(self.amount(101,pnl,now)['tier'],tier)
         self.assertEqual(self.amount(101,3,7200)['tier'],'major')
+
+    def test_amount_arming_is_reachable_and_relative_to_saved_trade_plan(self):
+        from position_policy import trailing_evidence
+        self.t['policy_json']=json.dumps({'atr14':10,'max_order_spend_usd':200,
+                                          'estimated_net_target_profit':6,
+                                          'profit_trailing_policy_version':2})
+        for pnl,tier in [(3,'tracking'),(3.01,'prime'),(4.8,'prime'),(4.81,'major')]:
+            result=trailing_evidence(self.t,{**self.p,'unrealized_pnl':pnl},
+                                     {'bid':101,'ask':101.1})
+            self.assertEqual(result['tier'],tier)
+        self.assertEqual(result['spend_relative_arm_usd'],{'prime':10.0,'major':20.0})
+        self.assertAlmostEqual(result['effective_arm_usd']['prime'],3.0)
+        self.assertAlmostEqual(result['effective_arm_usd']['major'],4.8)
+        self.assertEqual(result['max_order_spend_usd'],200)
+
+    def test_relative_policy_never_retroactively_arms_a_losing_trade_from_old_peak(self):
+        from position_policy import trailing_evidence
+        self.t['policy_json']=json.dumps({'atr14':10,'max_order_spend_usd':200,
+                                          'estimated_net_target_profit':6,
+                                          'profit_trailing_policy_version':2})
+        prior={'arming_basis':'amount','tier':'tracking','peak_profit_usd':9}
+        losing=trailing_evidence(self.t,{**self.p,'unrealized_pnl':-20},
+            {'bid':90,'ask':90.1},best_price=110,previous_evidence=prior)
+        self.assertEqual(losing['tier'],'tracking')
+        self.assertFalse(losing['close_due'])
+        self.assertIsNone(losing['armed_at'])
+        armed=trailing_evidence(self.t,{**self.p,'unrealized_pnl':3.01},
+            {'bid':103,'ask':103.1},best_price=110,previous_evidence=losing)
+        self.assertEqual(armed['tier'],'prime')
+        self.assertTrue(armed['newly_armed'])
+        self.assertFalse(armed['close_due'])
+
+    def test_tiny_target_cannot_reduce_amount_arming_below_floor(self):
+        from position_policy import trailing_evidence
+        self.t['policy_json']=json.dumps({'atr14':10,'max_order_spend_usd':200,
+            'estimated_net_target_profit':.5,'profit_trailing_policy_version':2})
+        result=trailing_evidence(self.t,{**self.p,'unrealized_pnl':1},
+                                 {'bid':101,'ask':101.1})
+        self.assertEqual(result['effective_arm_usd'],{'prime':2.0,'major':4.0})
+        self.assertEqual(result['tier'],'tracking')
+
+    def test_legacy_trade_discards_relative_policy_tier_written_during_bad_migration(self):
+        from position_policy import trailing_evidence
+        self.t['policy_json']=json.dumps({'atr14':10})
+        prior={'arming_basis':'amount','tier':'major','armed_tier':'major',
+               'peak_profit_usd':9,'profit_trailing_policy_version':2}
+        result=trailing_evidence(self.t,{**self.p,'unrealized_pnl':-20},
+            {'bid':90,'ask':90.1},best_price=110,previous_evidence=prior)
+        self.assertEqual(result['profit_trailing_policy_version'],1)
+        self.assertEqual(result['tier'],'tracking')
+        self.assertFalse(result['close_due'])
+        self.assertEqual(result['best_price'],100)
+        self.assertTrue(result['legacy_trade_exempt'])
+        self.assertFalse(result['arming_eligible'])
+
+    def test_legacy_amount_trade_cannot_arm_even_above_old_absolute_threshold(self):
+        from position_policy import trailing_evidence
+        self.t['policy_json']=json.dumps({'atr14':10})
+        result=trailing_evidence(self.t,{**self.p,'unrealized_pnl':100},
+                                 {'bid':120,'ask':120.1})
+        self.assertEqual(result['tier'],'tracking')
+        self.assertFalse(result['close_due'])
+        self.assertTrue(result['legacy_trade_exempt'])
 
     def test_cash_peak_persists_for_long_and_short_retreat(self):
         for side,peak,retreat in [('LONG',103,101),('SHORT',97,99)]:
@@ -164,7 +230,7 @@ class AmountArmingTests(unittest.TestCase):
 
     def test_basis_switch_resets_peaks_but_freezes_entry_atr(self):
         self.observe(120,0)
-        self.t['policy_json']=json.dumps({'atr14':100})
+        self.t['policy_json']=json.dumps({'atr14':100,'profit_trailing_policy_version':2})
         result=self.amount(103,11,1800)
         self.assertEqual(result['best_price'],103);self.assertEqual(result['entry_atr'],10)
         self.assertFalse(result['close_due'])

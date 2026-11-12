@@ -69,6 +69,27 @@ class VolumeCalculationTests(unittest.TestCase):
 
 
 class VolumeGateTests(unittest.TestCase):
+    def test_fresh_strong_intraday_opposition_vetoes_both_directions(self):
+        for side,state,slope,ema9,ema20,last,opening in [
+            ('SHORT','bullish','rising',102,101,103,102),
+            ('LONG','bearish','falling',98,99,97,98),
+        ]:
+            c=candidate(side,.9)
+            c['volume_context'].update(
+                intraday_structure_state=state,vwap_slope=slope,ema9=ema9,ema20=ema20,
+                last=last,previous=last-.1 if side=='SHORT' else last+.1,
+                opening_range_high=opening if side=='SHORT' else 104,
+                opening_range_low=opening if side=='LONG' else 96)
+            gate=app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])
+            self.assertFalse(gate['accepted'],(side,gate))
+            self.assertIn('fresh intraday tape is strongly', ' '.join(gate['rejection_reasons']))
+
+    def test_mixed_intraday_tape_does_not_create_hard_veto(self):
+        c=candidate('SHORT',.9)
+        c['volume_context'].update(intraday_structure_state='bullish',vwap_slope='falling',ema9=99,ema20=100)
+        gate=app.evaluate_strategist_gate(c,'SHORT',[],app.DEFAULT_AGENT_RULES['strategist'])
+        self.assertTrue(gate['accepted'],gate['rejection_reasons'])
+
     def test_completed_intraday_structure_is_directional_and_symmetric(self):
         for side,state,slope,ema9,ema20 in [('LONG','bullish','rising',101,100),('SHORT','bearish','falling',99,100)]:
             c=candidate(side)

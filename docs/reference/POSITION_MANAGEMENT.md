@@ -194,9 +194,18 @@ normal worker continues reconciliation; unarmed positions retain normal SL/TP.
 ## Selectable arming — 30 October 2026
 
 `profit_trailing_arming_basis` selects `amount` (new default) or `atr`.
-Amount arms prime strictly above `profit_trailing_prime_arm_usd=10` and major
-strictly above `profit_trailing_major_arm_usd=20`, using broker-reported unrealized
-USD P/L without multiplying leverage again. ATR mode retains the alternative
+Amount uses broker-reported unrealized USD P/L without multiplying leverage
+again. Prime and major arm strictly above the minimum of their configured USD
+ceilings ($10 / $20), saved spend percentages (5% / 10%), and planned net target
+fractions (50% / 80%). With a $200 cap those spend ceilings remain $10 / $20,
+while a $6 planned net target makes the reachable thresholds $3 / $4.80. Prime
+and major have $2 / $4 safety floors. Relative thresholds apply only to trades
+whose saved entry policy is version 2 or newer. A trade arms or upgrades only
+when its currently observed positive broker P/L strictly crosses the applicable
+threshold; a stored historical peak cannot newly arm a losing position. The
+arming time and profit are persisted. Legacy amount-mode trades without an
+explicit version-2 entry policy are exempt from automated trailing arming and
+drawdown closure; their existing broker SL/TP remains active. ATR mode retains the alternative
 0.5 / 1 entry ATR arming thresholds. These are alternatives, not combined gates.
 Both modes retain 0.15 / 0.25 entry ATR retreat distances and direction-aware
 LONG bid highs / SHORT ask lows. Entry ATR is still required in amount mode.
@@ -208,3 +217,22 @@ reconfirmation are retained. The interval default for new installations is 30.
 Original SL/TP remain active before arming. The local editor and Telegram expose
 the selector and both sets of thresholds; the reporting dashboard labels the
 selected basis, with old snapshots lacking a selector interpreted as ATR.
+
+
+## Cost-inclusive protection rollout — 11 November 2026
+
+New entries are sized against a loss budget including forecast costs and a reserve
+of at least two observed spreads or 10 bps exposure. Both the configured spend-cap
+loss percentage and actual committed-margin loss percentage apply (10% each).
+The structural ATR stop is preserved: an excessive percentage of actual margin
+rejects an entry instead of creating an artificially close stop. Final broker
+costs must pass both budgets and minimum net reward/risk (1:1 active at rollout).
+
+The former `enforce_cost_inclusive_protection` held-position rollout is retired.
+Applying today's entry economics retrospectively caused premature losing exits
+and conflicted with the held-position strategy. The compatibility flag cannot be
+enabled, outstanding rollout close intents are superseded, and existing positions
+retain their entry-time SL/TP plus normal profit-trailing and recovery behavior.
+Cost-inclusive budgets and minimum reward/risk remain mandatory for new entries.
+This is planned protection, not a fill guarantee: gaps, costs and slippage can
+exceed the entry-time budget.

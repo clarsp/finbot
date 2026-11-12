@@ -2,7 +2,7 @@
 AGENT_RULE_HELP = {'profit_review_exits_enabled': 'Allow a news or sizing review to request closure only above the '
                                 'conservative net-profit floor. Never authorizes a discretionary losing '
                                 'exit. SL/TP and explicit user closes remain active.',
- 'minimum_reward_risk': 'Minimum net target reward divided by stop distance. Zero allows any strictly '
+ 'minimum_reward_risk': 'Minimum net target reward divided by cost-inclusive planned loss. Zero allows any strictly '
                         'positive estimated net target profit; other risk and execution checks still apply.',
  'profit_exit_min_net_usd': 'Minimum estimated net profit after fees, conservative financing and slippage '
                             'reserve. Default $1; combined with the margin percentage floor by taking the '
@@ -59,7 +59,8 @@ AGENT_RULE_HELP = {'profit_review_exits_enabled': 'Allow a news or sizing review
                    'This is a scenario, not a loss guarantee.',
  'max_stressed_loss_pct': 'Maximum portfolio loss under the configured stop-plus-gap stress scenario, as a '
                           'fraction of equity.',
- 'stop_atr_multiple': 'Distance from entry to stop loss in ATR14 units. The current default is 2× ATR14.',
+ 'stop_atr_multiple': 'Distance from entry to stop loss in ATR14 units. The current default is 1.5× ATR14.',
+ 'max_planned_loss_spend_pct': 'Maximum planned stop loss before costs as a fraction of the configured order-spend cap. Default 10%; with a $200 cap, sizing is reduced until planned stop risk is at most $20.',
  'sector_exposure_enabled': 'Optional sector concentration gate. Requires verified sector labels for every '
                             'broker holding; unknown sectors block new orders when enabled.',
  'max_sector_exposure_pct': 'Maximum gross notional per sector as a fraction of equity when the sector gate '
@@ -186,16 +187,22 @@ AGENT_RULE_HELP['profit_trailing_mode'] = (
     'for broker minimum distances and activation behavior before use.')
 
 AGENT_RULE_HELP.update({
- 'profit_trailing_arming_basis':'Choose amount (default) or atr to arm profit protection. Amount uses the highest freshly observed broker unrealized USD profit; prime above $10, major above $20 by default. ATR uses favorable entry-ATR movement instead. These alternatives are not combined. Existing broker stops are never removed or loosened when changing basis. New observations start on a basis change; ATR retreat distances remain in effect.',
- 'profit_trailing_prime_arm_usd':'Arm prime after observed broker unrealized profit strictly exceeds this USD amount. Default $10. Used only with amount arming. Broker P/L already incorporates position sizing/leverage; do not multiply leverage again.',
- 'profit_trailing_major_arm_usd':'Upgrade to major after observed broker unrealized profit strictly exceeds this USD amount. Default $20; must exceed prime. Used only with amount arming. A wider major retreat does not loosen an existing tighter broker stop.',
+ 'profit_trailing_arming_basis':'Choose amount (default) or atr to arm profit protection. Amount uses the highest freshly observed broker unrealized USD profit and thresholds relative to the saved spend cap and planned target. ATR uses favorable entry-ATR movement instead. These alternatives are not combined. Existing broker stops are never removed or loosened when changing basis. New observations start on a basis change; ATR retreat distances remain in effect.',
+ 'profit_trailing_prime_arm_usd':'Absolute prime arming ceiling. The effective amount is also capped at 5% of the saved order-spend cap and 50% of planned net target profit, making it $10 at a $200 cap only when the trade target can reach it.',
+ 'profit_trailing_major_arm_usd':'Absolute major arming ceiling. The effective amount is also capped at 10% of the saved order-spend cap and 80% of planned net target profit, making it $20 at a $200 cap only when reachable.',
+ 'profit_trailing_prime_arm_spend_pct':'Prime amount threshold as a fraction of the entry-time order-spend cap. Default 5% ($10 for a $200 cap).',
+ 'profit_trailing_major_arm_spend_pct':'Major amount threshold as a fraction of the entry-time order-spend cap. Default 10% ($20 for a $200 cap).',
+ 'profit_trailing_prime_target_fraction':'Prime amount threshold cannot exceed this fraction of planned net target profit. Default 50%.',
+ 'profit_trailing_major_target_fraction':'Major amount threshold cannot exceed this fraction of planned net target profit. Default 80%.',
+ 'profit_trailing_prime_min_arm_usd':'Safety floor for prime amount arming. Default $2; a small planned target cannot reduce the effective threshold below it.',
+ 'profit_trailing_major_min_arm_usd':'Safety floor for major amount arming. Default $4; a small planned target cannot reduce the effective threshold below it.',
  'profit_trailing_enabled':'Enable profit protection with selectable amount or ATR arming. Retreat distances always use frozen entry ATR; LONG uses bid and SHORT uses ask. Broker-native trailing and scheduled reconfirmation retain existing SL/TP protection.',
 })
 
-AGENT_RULE_LABELS = {'profit_trailing_arming_basis':'Arming basis','profit_trailing_prime_arm_usd':'Prime arming profit (USD)','profit_trailing_major_arm_usd':'Major arming profit (USD)','profit_trailing_mode':'Profit protection mechanism','profit_trailing_enabled': 'Enable profit protection', 'profit_trailing_interval_minutes': 'Price tracking interval (minutes)', 'profit_trailing_prime_arm_atr': 'Prime arming movement (entry ATR)', 'profit_trailing_major_arm_atr': 'Major arming movement (entry ATR)', 'profit_trailing_prime_retreat_atr': 'Prime retreat from best price (entry ATR)', 'profit_trailing_major_retreat_atr': 'Major retreat from best price (entry ATR)', 'news_max_hold_hours': 'News review interval (hours)', 'mean_reversion_max_hold_hours': 'Mean reversion review interval (hours)'}
+AGENT_RULE_LABELS = {'profit_trailing_arming_basis':'Arming basis','profit_trailing_prime_arm_usd':'Prime arming ceiling (USD)','profit_trailing_major_arm_usd':'Major arming ceiling (USD)','profit_trailing_prime_arm_spend_pct':'Prime arming / spend cap','profit_trailing_major_arm_spend_pct':'Major arming / spend cap','profit_trailing_prime_target_fraction':'Prime arming / planned target','profit_trailing_major_target_fraction':'Major arming / planned target','profit_trailing_prime_min_arm_usd':'Prime arming floor (USD)','profit_trailing_major_min_arm_usd':'Major arming floor (USD)','max_planned_loss_spend_pct':'Maximum planned loss / spend cap','profit_trailing_mode':'Profit protection mechanism','profit_trailing_enabled': 'Enable profit protection', 'profit_trailing_interval_minutes': 'Price tracking interval (minutes)', 'profit_trailing_prime_arm_atr': 'Prime arming movement (entry ATR)', 'profit_trailing_major_arm_atr': 'Major arming movement (entry ATR)', 'profit_trailing_prime_retreat_atr': 'Prime retreat from best price (entry ATR)', 'profit_trailing_major_retreat_atr': 'Major retreat from best price (entry ATR)', 'news_max_hold_hours': 'News review interval (hours)', 'mean_reversion_max_hold_hours': 'Mean reversion review interval (hours)'}
 
 def rule_metadata(rules):
-    return {agent: {key: {"label": AGENT_RULE_LABELS.get(key, key.replace("_", " ").title()), "help": AGENT_RULE_HELP.get(key, ""), "unit": "USD" if key in {"profit_trailing_prime_arm_usd","profit_trailing_major_arm_usd"} else "ATR" if key.startswith("profit_trailing_") and key.endswith("_atr") else "minutes" if key == "profit_trailing_interval_minutes" else ""} for key in values if key != "status"} for agent, values in rules.items() if isinstance(values, dict)}
+    return {agent: {key: {"label": AGENT_RULE_LABELS.get(key, key.replace("_", " ").title()), "help": AGENT_RULE_HELP.get(key, ""), "unit": "USD" if key in {"profit_trailing_prime_arm_usd","profit_trailing_major_arm_usd"} else "fraction" if key.endswith("_pct") or key.endswith("_fraction") else "ATR" if key.startswith("profit_trailing_") and key.endswith("_atr") else "minutes" if key == "profit_trailing_interval_minutes" else ""} for key in values if key != "status"} for agent, values in rules.items() if isinstance(values, dict)}
 
 AGENT_RULE_HELP.update({
     'volume_confirmation_enabled': 'Allow fresh direction-aligned RVOL/VWAP evidence to reduce directional confidence thresholds. Reversal measurements and all capital risk limits remain unchanged.',
@@ -208,3 +215,13 @@ AGENT_RULE_HELP['recent_trend_enabled'] = 'Use recent 7/14-session price directi
 
 AGENT_RULE_LABELS['trend_auto_confirm_enabled'] = 'Auto-confirm trend entries'
 AGENT_RULE_HELP['trend_auto_confirm_enabled'] = 'Automatically confirm recent-trend entries when required RVOL/VWAP follow-through or measured reversal checks pass. ON never bypasses missing/stale measurements, confidence, risk or broker checks. OFF holds entries needing confirmation for review, including manual submission through the same guards; it does not disable ordinary entries that need no extra confirmation. Reassessment occurs in normal research cycles, not a standing broker order.'
+
+AGENT_RULE_HELP.update({
+ 'max_planned_loss_margin_pct':'Maximum cost-inclusive planned loss as a fraction of actual committed margin. Trades that cannot meet it are rejected rather than given an artificial tighter stop.',
+ 'protection_slippage_bps':'Slippage reserve in basis points of exposure; at least two current spreads are reserved.',
+ 'enforce_cost_inclusive_protection':'Retired compatibility flag. Held positions are never closed by a retrospective entry-policy review; cost-inclusive limits still gate new entries.'
+})
+
+AGENT_RULE_LABELS.update({'max_planned_loss_margin_pct':'Maximum planned loss / actual margin','protection_slippage_bps':'Protection slippage reserve (bps)','enforce_cost_inclusive_protection':'Retired held-position enforcement'})
+
+AGENT_RULE_HELP['max_planned_loss_spend_pct']='Maximum planned loss including forecast costs and slippage reserve as a fraction of the configured order-spend cap. With a $200 cap and 10%, planned total loss must fit $20. The actual-margin loss limit also applies.'

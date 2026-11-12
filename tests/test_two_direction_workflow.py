@@ -30,13 +30,23 @@ class SizingTests(unittest.TestCase):
         return workflow.size_order(**args)
 
     def test_both_sides_have_realistic_opposite_protection(self):
-        for side, stop, target in [('LONG',96,106),('SHORT',104,94)]:
+        for side, stop, target in [('LONG',97,104.5),('SHORT',103,95.5)]:
             result = self.size(side=side)
             self.assertEqual(result['proposed_stop'],stop)
             self.assertEqual(result['proposed_take_profit'],target)
             self.assertFalse(result['execution_reasons'])
             self.assertLessEqual(result['proposed_units'],5)
             self.assertLessEqual(result['estimated_total_spend'],200)
+
+    def test_planned_stop_loss_is_relative_to_order_spend_cap(self):
+        result = self.size(atr=10)
+        self.assertLessEqual(result['planned_stop_risk'],20)
+        self.assertEqual(result['max_planned_stop_loss_usd'],20)
+        self.assertEqual(result['sizing']['binding_limit'],'planned_loss_spend')
+        execution={**app.DEFAULT_AGENT_RULES['execution'],'max_order_spend_usd':100}
+        result = self.size(atr=10,execution_rules=execution)
+        self.assertLessEqual(result['planned_stop_risk'],10)
+        self.assertEqual(result['max_planned_stop_loss_usd'],10)
 
     def test_unit_and_spend_caps_both_apply(self):
         self.assertEqual(self.size(entry=10,atr=.1)['proposed_units'],5)
@@ -155,6 +165,9 @@ class DatabaseTests(unittest.TestCase):
         # Entry-path fixtures explicitly allow weekends; scheduler tests cover the default restriction.
         app.configure_research_schedule('manual',60,weekend_trading_enabled=True)
         self.rules=copy.deepcopy(app.DEFAULT_AGENT_RULES)
+        # These fixtures test direction/routing independently of rollout risk selection.
+        # Strict budgets and payoff rejection have dedicated protection regressions.
+        self.rules['risk_manager'].update(minimum_reward_risk=0,max_planned_loss_margin_pct=1)
         self.stack.enter_context(patch.object(app,'get_agent_rules',return_value=self.rules))
         self.settings=types.SimpleNamespace(broker_provider='etoro',etoro_demo_trading=True,openai_api_key='')
         self.stack.enter_context(patch.object(app.IntegrationSettings,'from_environment',return_value=self.settings))

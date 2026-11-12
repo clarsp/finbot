@@ -19,6 +19,9 @@ TZ = ZoneInfo('Europe/Stockholm')
 PREFIX = 'FINBOT_TELEGRAM_'
 EDITABLE = {
     'position_manager': {'profit_trailing_arming_basis','profit_trailing_prime_arm_usd','profit_trailing_major_arm_usd','profit_trailing_mode', 'profit_trailing_enabled', 'profit_trailing_interval_minutes',
+        'profit_trailing_prime_arm_spend_pct','profit_trailing_major_arm_spend_pct',
+        'profit_trailing_prime_target_fraction','profit_trailing_major_target_fraction',
+        'profit_trailing_prime_min_arm_usd','profit_trailing_major_min_arm_usd',
         'profit_trailing_prime_arm_atr', 'profit_trailing_major_arm_atr',
         'profit_trailing_prime_retreat_atr', 'profit_trailing_major_retreat_atr',
         'profit_review_exits_enabled', 'profit_exit_min_net_usd', 'profit_exit_min_margin_pct',
@@ -26,7 +29,7 @@ EDITABLE = {
     'execution': {'max_order_units', 'max_order_spend_usd', 'max_trades_per_cycle', 'max_research_age_hours'},
     'risk_manager': {'max_open_positions', 'risk_per_trade_pct', 'max_total_risk_pct',
         'max_gross_exposure_pct', 'max_single_position_exposure_pct', 'max_stressed_loss_pct',
-        'minimum_reward_risk', 'stop_atr_multiple', 'target_reward_risk', 'max_target_atr_multiple'},
+        'minimum_reward_risk', 'stop_atr_multiple', 'target_reward_risk', 'max_target_atr_multiple','max_planned_loss_spend_pct'},
     'strategist': {'min_confidence', 'fundamental_confirmation_min_confidence',
         'allow_mixed_trend_reversals', 'fresh_boundary_entries_enabled',
         'trend_auto_confirm_enabled', 'recent_trend_enabled', 'volume_confirmation_enabled', 'volume_min_rvol', 'volume_max_vwap_distance_atr', 'volume_confidence_relaxation',
@@ -359,7 +362,9 @@ async def answer(app, text, history=None, authorize=None):
             for p in context['open_positions']:
                 t=tracking.get(p['id']); e=json.loads(t['evidence']) if t else {}
                 observed=datetime.fromtimestamp(t['checked_at'],TZ).isoformat() if t else 'not observed'
-                lines.append(f"#{p['id']} {p['symbol']} {p['side']} {p['status']}: profit {e.get('profit_usd','unknown')}, {e.get('tier','untracked')}; arming {e.get('arming_basis','atr')}, peak USD {e.get('peak_profit_usd','not applicable')}; progress {e.get('current_movement_atr','unknown')} ATR, best price {e.get('best_price','unknown')}, trigger price {e.get('trigger_price','not armed')}; observed {observed}")
+                arms=e.get('effective_arm_usd')
+                arm_text=f", effective USD arms {arms}" if arms else ''
+                lines.append(f"#{p['id']} {p['symbol']} {p['side']} {p['status']}: profit {e.get('profit_usd','unknown')}, {e.get('tier','untracked')}; arming {e.get('arming_basis','atr')}, peak USD {e.get('peak_profit_usd','not applicable')}{arm_text}; progress {e.get('current_movement_atr','unknown')} ATR, best price {e.get('best_price','unknown')}, trigger price {e.get('trigger_price','not armed')}; observed {observed}")
             return '\n'.join(lines)[:3500]
         lines=[context['date']+' Stockholm: '+json.dumps(context['status_counts']), 'Latest recorded decisions (up to 80; creation times in Stockholm):']
         lines.extend(f"#{r['id']} {r['symbol']} · {r['trade_created_stockholm']} · {r['stage']} {r['decision']}: {r['message']}" for r in context['recent_decisions'])

@@ -109,5 +109,9 @@ The optional ATR mechanism is selected with `profit_trailing_mode` (`"scheduled"
 
 Profit protection supports `position_manager.profit_trailing_arming_basis`
 (`amount` or `atr`) and configurable `profit_trailing_prime_arm_usd` /
-`profit_trailing_major_arm_usd` (defaults 10 / 20). `/positions` identifies the
-recorded arming basis and cash peak alongside ATR movement and price triggers.
+`profit_trailing_major_arm_usd` ceilings (defaults 10 / 20). Effective amount
+thresholds are also capped at 5% / 10% of saved spend and 50% / 80% of planned
+net target, with $2 / $4 minimum floors. Relative thresholds apply to new
+version-2 trade plans and require a current positive crossing. `/positions`
+identifies the recorded arming basis, effective arms,
+and cash peak alongside ATR movement and price triggers.

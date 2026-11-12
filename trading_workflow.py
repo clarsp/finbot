@@ -182,7 +182,7 @@ def size_order(*, side: str, entry: float, atr: float, equity: float, cash: floa
     setup = setup or {}
     reversion = bool(setup.get('approved') and setup.get('framework', 'CONDITIONAL_MEAN_REVERSION') == 'CONDITIONAL_MEAN_REVERSION')
     breakout = bool(setup.get('approved') and setup.get('framework') == 'NEWS_BREAKOUT_CONTINUATION')
-    stop = float(setup["stop"]) if reversion else entry - sign * atr * positive(risk_rules.get("stop_atr_multiple", 2), "Stop ATR")
+    stop = float(setup["stop"]) if reversion else entry - sign * atr * positive(risk_rules.get("stop_atr_multiple", 1.5), "Stop ATR")
     distance = sign * (entry - stop)
     positive(stop, "Stop price")
     positive(distance, "Stop distance")
@@ -234,11 +234,16 @@ def size_order(*, side: str, entry: float, atr: float, equity: float, cash: floa
     capacity = max(0, equity * float(risk_rules.get("max_gross_exposure_pct", 1)) - gross)
     max_units = positive(execution_rules.get("max_order_units", 5), "Maximum units")
     max_spend = positive(execution_rules.get("max_order_spend_usd", 200), "Maximum spend")
+    planned_loss_pct = positive(risk_rules.get("max_planned_loss_spend_pct", .10), "Maximum planned loss / spend")
+    if planned_loss_pct > 1:
+        raise ValueError("Maximum planned loss / spend must not exceed 100%.")
+    max_planned_stop_loss = max_spend * planned_loss_pct
     gap = max(0, float(risk_rules.get("stress_gap_pct", .05)))
     stress_budget = max(0, equity*positive(risk_rules.get("max_stressed_loss_pct", .10), "Stress loss limit") - open_risk - gross*gap)
     limits = {"stress_loss": stress_budget/(distance+entry*gap),
               "single_position_exposure": equity*positive(risk_rules.get("max_single_position_exposure_pct", .10), "Single position exposure")/entry,
               "risk": risk_budget/distance, "units": max_units,
+              "planned_loss_spend": max_planned_stop_loss/distance,
               "spend": max_spend*leverage/entry, "cash": cash*leverage/entry,
               "portfolio_exposure": capacity/entry}
     units = math.floor(max(0, min(limits.values())) * 1_000_000) / 1_000_000
@@ -251,6 +256,11 @@ def size_order(*, side: str, entry: float, atr: float, equity: float, cash: floa
     limits["spend"] = max_spend / (entry/leverage + cost_per_unit)
     limits["cash"] = cash / (entry/leverage + cost_per_unit)
     units = math.floor(max(0, min(limits.values())) * 1_000_000) / 1_000_000
+    slippage_per_unit = max(2*spread, entry*float(risk_rules.get('protection_slippage_bps',10))/10000)
+    loss_per_unit = distance + cost_per_unit + slippage_per_unit
+    limits['planned_loss_spend'] = max_planned_stop_loss / loss_per_unit
+    units = math.floor(max(0,min(limits.values()))*1_000_000)/1_000_000
+    margin_loss_pct = positive(risk_rules.get('max_planned_loss_margin_pct',.10), 'Maximum loss / actual margin')
     errors = []
     terminal_reasons=[]
     if target_evidence.get("entry_blocked"):
@@ -267,14 +277,14 @@ def size_order(*, side: str, entry: float, atr: float, equity: float, cash: floa
         errors.append("Risk on existing broker positions cannot be verified because stop, direction, fill, or quantity is missing.")
     if not units:
         errors.append("No risk budget remains for a new position." if risk_budget <= 0 else "No cash or portfolio exposure capacity remains for a new position.")
-    net_reward = reward - cost_per_unit
+    net_reward = reward - cost_per_unit - slippage_per_unit
     minimum_rr = float(risk_rules.get("minimum_reward_risk", 0))
     economic_failures = []
     if target_evidence.get('entry_blocked'):
         economic_failures.append('no_valid_structure_target')
     if net_reward <= 0:
         economic_failures.append("non_positive_net_reward")
-    if net_reward / distance < minimum_rr:
+    if net_reward / loss_per_unit < minimum_rr:
         economic_failures.append("below_minimum_reward_risk")
     if economic_failures:
         reason = (
@@ -285,18 +295,22 @@ def size_order(*, side: str, entry: float, atr: float, equity: float, cash: floa
         )
         if not terminal_reasons:terminal_reasons.append(reason)
         errors.append(reason)
+    if loss_per_unit > entry/leverage*margin_loss_pct+1e-9:
+        terminal_reasons.append('Cost-inclusive stop risk exceeds the maximum loss percentage of actual committed margin; reduce leverage or reject, never squeeze the structural stop.')
+        errors.append(terminal_reasons[-1])
     economics = {
         "passed": not economic_failures, "failure_codes": economic_failures,
-        "gross_reward_per_unit": reward, "estimated_cost_per_unit": cost_per_unit,
-        "net_reward_per_unit": net_reward, "stop_risk_per_unit": distance,
-        "gross_reward_risk": reward/distance, "net_reward_risk": net_reward/distance,
+        "gross_reward_per_unit": reward, "estimated_cost_per_unit": cost_per_unit+slippage_per_unit,
+        "net_reward_per_unit": net_reward, "stop_risk_per_unit": distance, "cost_inclusive_risk_per_unit": loss_per_unit,
+        "gross_reward_risk": reward/distance, "net_reward_risk": net_reward/loss_per_unit,
         "minimum_reward_risk": minimum_rr, "actual_units": units,
         "estimated_gross_target_profit": units*reward, "estimated_net_target_profit": units*net_reward,
         "planned_stop_loss_before_costs": units*distance,
-        "estimated_stop_loss_with_costs": units*(distance+cost_per_unit),
-        "required_target_distance": cost_per_unit + minimum_rr*distance,
+        "estimated_stop_loss_with_costs": units*loss_per_unit,
+        "slippage_reserve": units*slippage_per_unit,
+        "required_target_distance": cost_per_unit+slippage_per_unit + minimum_rr*loss_per_unit,
         "target_constrained_by_structure": bool(target_evidence.get("adjusted")),
-        "formula": "net reward/risk = (directional target distance - estimated cost per unit) / stop distance; leverage is already included in actual units",
+        "formula": "net reward/risk = (directional target distance - estimated costs and reserve per unit) / (stop distance + estimated costs and reserve per unit); leverage is already included in actual units",
     }
     protection = {
         "target_selection": target_evidence,
@@ -310,7 +324,7 @@ def size_order(*, side: str, entry: float, atr: float, equity: float, cash: floa
         "stop_atr_multiple": distance / atr,
         "target_atr_multiple": reward / atr,
         "reward_risk_ratio": reward / distance,
-        "net_reward_risk_ratio": net_reward / distance,
+        "net_reward_risk_ratio": net_reward / loss_per_unit,
         "formula": (
             target_evidence.get("formula", "Baseline target capped before daily/weekly/monthly support/resistance; stop preserved.")
             if target_evidence["adjusted"] else
@@ -325,16 +339,19 @@ def size_order(*, side: str, entry: float, atr: float, equity: float, cash: floa
             "gross_exposure": gross, "projected_gross_exposure": gross + units*entry,
             "required_margin": units*entry/leverage, "notional": units*entry,
             "estimated_total_spend": units*(entry/leverage+cost_per_unit),
-            "planned_stop_risk": units*distance, "estimated_costs": units*cost_per_unit,
+            "planned_stop_risk": units*distance, "estimated_costs": units*(cost_per_unit+slippage_per_unit),
+            "slippage_reserve": units*slippage_per_unit, "cost_inclusive_stop_risk": units*loss_per_unit,
+            "max_planned_stop_loss_usd": max_planned_stop_loss,
+            "max_planned_loss_spend_pct": planned_loss_pct,
             "cost_assumptions": {"units": units, "spread_per_unit": spread,
                                  "roundtrip_bps": configured_bps, "financing_annual_pct": annual*100,
                                  "holding_hours": holding_hours, "currency": "USD",
                                  "source": "entry-time configured forecast; broker opening fees reserved separately"},
-            "estimated_net_target_profit": units*(reward-cost_per_unit),
+            "estimated_net_target_profit": units*net_reward,
             "economic_gate": economics,
             "unverifiable_positions": unknown, "rejection_reasons": terminal_reasons, "execution_reasons": errors, "holding_hours": holding_hours,
             "protection": protection,
-            "sizing": {"formula": "min(risk budget / stop distance, unit cap, spend × leverage / price, cash × leverage / price, remaining gross exposure / price, single-position exposure, stress-loss capacity, sector capacity when enabled)",
+            "sizing": {"formula": "min(risk budget / stop distance, planned-loss cap / stop distance, unit cap, spend × leverage / price, cash × leverage / price, remaining gross exposure / price, single-position exposure, stress-loss capacity, sector capacity when enabled)",
                        "limits_units": limits, "binding_limit": min(limits, key=limits.get),
                        "max_units": max_units, "max_spend_usd": max_spend,
                        "spend_basis": "account capital / margin, before final broker fees", "units": units}}
