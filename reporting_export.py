@@ -60,6 +60,84 @@ def parsed(value,default=None):
     except (TypeError,ValueError):return {} if default is None else default
 
 
+def _priority_decision_evidence(value):
+    """Retain a small, useful company and market snapshot when detail is oversized."""
+    if not isinstance(value,dict):return {}
+    analysis=value.get('analysis') if isinstance(value.get('analysis'),dict) else {}
+    candidate=value.get('candidate_context') or analysis.get('candidate_context') or {}
+    if not isinstance(candidate,dict):candidate={}
+    if not candidate and any(key in analysis for key in ('fundamentals','volume_context','daily_trend_context')):
+        candidate=analysis
+    gate=value.get('decision_gate') or analysis.get('decision_gate') or {}
+    if not isinstance(gate,dict):gate={}
+    fundamentals=(candidate.get('fundamentals') or analysis.get('fundamentals') or
+                  gate.get('fundamentals') or {})
+    fundamentals_path=('candidate_context.fundamentals' if candidate is not analysis and candidate.get('fundamentals')
+                       else 'analysis.fundamentals' if analysis.get('fundamentals')
+                       else 'decision_gate.fundamentals')
+    if not isinstance(fundamentals,dict):fundamentals={}
+    fundamental_fields=(
+        'data_status','data_source','company_name','ticker','sector','industry',
+        'reporting_period_end','fetched_at','statement_available_at',
+        'currency','financial_currency','total_revenue_ttm','revenue_yoy_growth_pct',
+        'net_profit_margin_pct','free_cash_flow_ttm','debt_to_equity_ratio','beta',
+        'forward_eps','forward_pe','trailing_eps','trailing_pe','share_price',
+        'availability_warning','statement_currency_warning',
+    )
+    company={key:fundamentals[key] for key in fundamental_fields if key in fundamentals}
+
+    volume_path=('candidate_context.volume_context' if candidate is not analysis and candidate.get('volume_context')
+                 else 'analysis.volume_context' if analysis.get('volume_context')
+                 else 'decision_gate.volume_confirmation.evidence')
+    volume=(candidate.get('volume_context') or
+            (gate.get('volume_confirmation') or {}).get('evidence') or {})
+    if not isinstance(volume,dict):volume={}
+    # These are compact scalar observations, including an explicit unavailable
+    # reason, rather than raw candle series or provider payloads.
+    volume_fields=(
+        'available','source','method','observed_at','through','session_open','session_close','reason',
+        'last','previous','rvol','volume','up_volume','down_volume','directional_volume_ratio',
+        'vwap','vwap_slope','vwap_change','ema9','ema20','intraday_structure_state',
+        'opening_range_high','opening_range_low','above_opening_range','below_opening_range',
+        'session_elapsed_minutes','session_remaining_minutes','time_of_day','baseline_sessions',
+        'completed_bars','previous_session_close','session_open_price','gap_pct','vwap_method',
+    )
+    market_volume={key:volume[key] for key in volume_fields if key in volume}
+    rel=volume.get('relative_strength')
+    if isinstance(rel,dict):
+        market_volume['relative_strength']={key:rel[key] for key in (
+            'available','benchmark','session_pct_points','last_15m_pct_points',
+            'last_60m_pct_points','role') if key in rel}
+
+    confirmation=gate.get('volume_confirmation') or {}
+    if not isinstance(confirmation,dict):confirmation={}
+    confirmation_fields=(
+        'qualified','side','reason','baseline_accepted','relaxation_used','risk_budget_changed',
+        'thresholds','intraday_confirmation_applied','rvol','directional_vwap_distance_atr',
+        'vwap_slope','intraday_structure_state','ema_aligned',
+    )
+    volume_review={key:confirmation[key] for key in confirmation_fields if key in confirmation}
+
+    fundamentals_review_fields=(
+        'fundamental_confirmation','fundamental_alignment','fundamental_evidence_role',
+        'fundamental_confirmation_min_confidence','fundamentals_strong','fundamentals_weak',
+        'fundamentals_known_metrics','fundamentals_supporting_metrics',
+    )
+    fundamentals_review={key:gate[key] for key in fundamentals_review_fields if key in gate}
+    result={}
+    if company:result['company_fundamentals']=company
+    if market_volume:result['volume_context']=market_volume
+    if volume_review:result['volume_confirmation']=volume_review
+    if fundamentals_review:result['fundamental_assessment']=fundamentals_review
+    if result:
+        result['evidence_source_paths']={
+            'company_fundamentals':fundamentals_path,
+            'volume_context':volume_path,
+            'volume_confirmation':'decision_gate.volume_confirmation',
+        }
+    return clean(result)
+
+
 def compact_evidence(value, budget=12000):
     """Bound duplicated context, retaining decisions/levels and visible provenance."""
     cleaned=clean(value)
@@ -91,6 +169,10 @@ def compact_evidence(value, budget=12000):
             'summary':{},'full_evidence':'Finbot primary database'}
     for key,value in list(scalars.items())[:24]:
         candidate={**result,'summary':{**result['summary'],key:value}}
+        if len(json.dumps(candidate,separators=(',',':'),ensure_ascii=False).encode())<=budget:result=candidate
+    priority=_priority_decision_evidence(cleaned)
+    if priority:
+        candidate={**result,'summary':{**result['summary'],**priority}}
         if len(json.dumps(candidate,separators=(',',':'),ensure_ascii=False).encode())<=budget:result=candidate
     return result
 
@@ -159,7 +241,7 @@ def build_snapshot(database, *, source_id='finbot/shared-demo', profile_id=1, no
             policy=parsed(t.get('policy_json'));observation=policy.get('broker_observation') or {}
             pid=str(t.get('broker_position_id') or '').removesuffix('.0');ledger=closed.get(pid)
             canonical=bool(pid and canonical_ids.get(pid)==int(t['id']))
-            fields=('id','symbol','company_name','side','status','leverage','allocated_capital','entry_price','quantity','stop_loss_price','take_profit_price','broker_order_id','broker_position_id','strategy_version','reconciliation_status','stop_state','reporting_archived')
+            fields=('id','symbol','company_name','side','status','leverage','allocated_capital','entry_price','quantity','stop_loss_price','take_profit_price','broker_order_id','broker_position_id','application_version','strategy_version','reconciliation_status','stop_state','reporting_archived')
             item={k:t.get(k) for k in fields}
             item.update(created_at=timestamp(t.get('created_at')),opened_at=timestamp(t.get('opened_at')),closed_at=timestamp(ledger.get('closed_at') if ledger else t.get('closed_at')),
                         realized_pnl=ledger.get('net_profit') if ledger and canonical and t['status']=='CLOSED' else None,

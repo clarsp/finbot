@@ -18,6 +18,7 @@ import makemoney as backend_module
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from app_version import APP_VERSION, WORKFLOW_VERSION
 from plotly.subplots import make_subplots
 from email_notifications import (
     build_trade_report_html,
@@ -106,7 +107,7 @@ from makemoney import (
     validate_session_token,
 )
 
-st.set_page_config(page_title="Finbot Local MVP", layout="wide")
+st.set_page_config(page_title=f"Finbot {APP_VERSION}", layout="wide")
 ENABLE_HTTPS = os.getenv("ENABLE_HTTPS", "false").lower() in {"1", "true", "yes", "on"}
 PUBLIC_HTTPS = ENABLE_HTTPS or os.getenv("FINBOT_PUBLIC_HTTPS", "false").lower() in {"1", "true", "yes", "on"}
 
@@ -390,7 +391,7 @@ def get_cookie_manager():
 
 
 def login_view(cookie_manager) -> bool:
-    st.title("Finbot Local MVP")
+    st.title(f"Finbot {APP_VERSION}")
 
     with st.form("login_form"):
         username = st.text_input("Username")
@@ -2352,7 +2353,8 @@ def render_trade_lifecycles(trades: list[Dict[str, Any]]) -> None:
                         + str(selection.get("formula") or protection.get("formula") or "Distances are calculated from the recorded entry using the ATR14 saved by the Risk Manager.")
                     )
             if trade.get("strategy_version"):
-                st.caption(f"Strategy {trade['strategy_version']} · {policy.get('framework', 'unknown')} · reassess after {policy.get('review_after_hours', policy.get('holding_hours', 'unknown'))} hours · elapsed time does not trigger closure")
+                version_label = (f"Finbot {trade['application_version']} · " if trade.get("application_version") else "")
+                st.caption(version_label + f"Strategy {trade['strategy_version']} · {policy.get('framework', 'unknown')} · reassess after {policy.get('review_after_hours', policy.get('holding_hours', 'unknown'))} hours · elapsed time does not trigger closure")
                 if policy.get("next_review_at"):
                     st.caption("Next reassessment: " + format_local_timestamp(policy["next_review_at"]))
 
@@ -3476,7 +3478,7 @@ def refresh_stale_backend_import() -> None:
         recorder_supported
         and fundamentals_supported
         and candidate_pool_supported
-        and hasattr(backend_module, "calculate_candidate_success_score")
+        and hasattr(backend_module, "calculate_market_evidence_priority")
         and strategy_gate_supported
         and trend_review_supported
         and hasattr(backend_module, "get_openai_usage_summary")
@@ -3614,6 +3616,7 @@ def _main_authenticated() -> None:
     backend_module.access.bind_session(session_token,selected)
     active=backend_module.access.require_profile('viewer',runtime=False)
     st.caption(f"Trading profile: {active['name']} · access: {active['effective_role']} · broker account link #{active.get('broker_account_id') or 'not connected'}")
+    st.caption(f"Finbot application {APP_VERSION} · entry workflow {WORKFLOW_VERSION}")
     if active['status']!='active':
         st.info('Draft profile: independent trading and isolated data are not enabled. Current shared-profile data is not shown here.')
         render_profile_page(username);return

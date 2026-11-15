@@ -4,11 +4,15 @@ from __future__ import annotations
 import math
 from recent_trend import active_recent_trend
 from price_structure import structure_target
+from app_version import WORKFLOW_VERSION
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-VERSION = "news_reaction_v5"
-MANAGED_VERSIONS = frozenset({'news_reaction_v2', 'news_reaction_v3', 'news_reaction_v4', VERSION})
+VERSION = WORKFLOW_VERSION
+MANAGED_VERSIONS = frozenset({
+    'news_reaction_v2', 'news_reaction_v3', 'news_reaction_v4',
+    'news_reaction_v5', VERSION,
+})
 
 
 def continuation_setup(candidate, side, rules, risk_rules=None):
@@ -41,8 +45,6 @@ def continuation_setup(candidate, side, rules, risk_rules=None):
             last, previous = positive(reaction['last'], 'Last close'), positive(reaction['previous'], 'Previous close')
             if min(sign*(last-boundary), sign*(previous-boundary), sign*(entry-boundary)) <= buffer or sign*(last-previous) <= 0:
                 result['reasons'].append('Breakout has not held beyond the boundary with directional follow-through.')
-        if float(candidate.get('confidence') or 0) < float(rules.get('conditional_mean_reversion_min_confidence', .7)):
-            result['reasons'].append('Breakout confidence is below the setup minimum.')
         result.update(boundary=boundary, buffer=buffer, side=side)
         result['approved'] = not result['reasons']
     except (KeyError, ValueError, TypeError, OverflowError):
@@ -50,40 +52,165 @@ def continuation_setup(candidate, side, rules, risk_rules=None):
     return result
 
 
-def select_entry_side(candidate, rules, risk_rules=None):
-    """One direction selector for research, strategy and submission rechecks."""
-    signal = candidate.get('signal')
-    side = 'LONG' if signal == 'bullish' else 'SHORT' if signal == 'bearish' else 'HOLD'
-    if side == 'HOLD':
-        return side
+def propose_entry_direction(candidate, rules, risk_rules=None):
+    """Combine independent, dated evidence; Researcher bias is context only."""
+    from price_structure import entry_structure_room
+
+    trend = candidate.get('daily_trend_context') or {}
+    intraday = candidate.get('volume_context') or {}
+    reaction = candidate.get('news_reaction') or {}
+    scores = {'LONG': 0.0, 'SHORT': 0.0}
+    evidence, families = [], {'LONG': set(), 'SHORT': set()}
+
+    def add(direction, points, family, label, detail=None):
+        if direction in scores and points > 0:
+            scores[direction] += points
+            families[direction].add(family)
+            evidence.append({'direction': direction, 'points': points, 'family': family,
+                             'signal': label, 'detail': detail})
+
+    # A completed, confirmed post-news move is strongest, but not the only
+    # legitimate market evidence when an article is commentary or unanchored.
+    if reaction.get('available'):
+        try:
+            anchor, last, previous = (float(reaction[k]) for k in ('anchor', 'last', 'previous'))
+            atr = positive(trend.get('atr14'), 'ATR14')
+            move, follow = last-anchor, last-previous
+            displacement = abs(move)/atr
+            if displacement >= float(rules.get('minimum_news_reaction_atr', .1)) and move*follow > 0:
+                add('LONG' if move > 0 else 'SHORT', 2.0, 'post_news_reaction',
+                    'completed post-news displacement and follow-through', round(displacement, 3))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+
+    # Fresh completed intraday context. All fields are ignored together when
+    # the session has ended or its last bar is stale.
+    fresh = False
+    if intraday.get('available'):
+        try:
+            parse = lambda key: datetime.fromisoformat(str(intraday[key]).replace('Z', '+00:00'))
+            through, opened, closed = (parse(key) for key in ('through', 'session_open', 'session_close'))
+            if through.tzinfo is None: through = through.replace(tzinfo=timezone.utc)
+            if opened.tzinfo is None: opened = opened.replace(tzinfo=timezone.utc)
+            if closed.tzinfo is None: closed = closed.replace(tzinfo=timezone.utc)
+            now = datetime.now(timezone.utc)
+            fresh = 0 <= (now-through).total_seconds() <= 900 and opened <= now < closed
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+    if fresh:
+        try:
+            last, previous = float(intraday['last']), float(intraday['previous'])
+            if last != previous:
+                add('LONG' if last > previous else 'SHORT', .8, 'latest_bar',
+                    'latest completed bar direction', round(100*(last/previous-1), 4))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+        if intraday.get('intraday_structure_state') in {'bullish', 'bearish'}:
+            add('LONG' if intraday['intraday_structure_state']=='bullish' else 'SHORT', .65,
+                'intraday_structure', 'recent intraday range structure', intraday['intraday_structure_state'])
+        if intraday.get('vwap_slope') in {'rising', 'falling'}:
+            add('LONG' if intraday['vwap_slope']=='rising' else 'SHORT', .45,
+                'vwap', 'VWAP slope', intraday['vwap_slope'])
+        try:
+            if intraday.get('vwap') is not None and intraday.get('last') is not None:
+                delta = float(intraday['last'])-float(intraday['vwap'])
+                if delta:
+                    add('LONG' if delta > 0 else 'SHORT', .45, 'vwap', 'last close relative to VWAP', round(delta, 4))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        try:
+            if intraday.get('ema9') is not None and intraday.get('ema20') is not None:
+                delta = float(intraday['ema9'])-float(intraday['ema20'])
+                if delta:
+                    add('LONG' if delta > 0 else 'SHORT', .4, 'moving_averages', 'EMA9/EMA20 alignment', round(delta, 4))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        try:
+            up, down, rvol = (float(intraday[k]) for k in ('up_volume', 'down_volume', 'rvol'))
+            total = up+down
+            if total > 0 and rvol >= 1.25 and max(up, down)/total >= .60:
+                add('LONG' if up > down else 'SHORT', .8, 'session_volume',
+                    'elevated relative volume skewed to candle direction',
+                    {'rvol': round(rvol, 3), 'up_volume_share': round(up/total, 3)})
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+        try:
+            last = float(intraday['last'])
+            high, low = intraday.get('opening_range_high'), intraday.get('opening_range_low')
+            if high is not None and last > float(high):
+                add('LONG', .65, 'opening_range', 'close above opening range')
+            elif low is not None and last < float(low):
+                add('SHORT', .65, 'opening_range', 'close below opening range')
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+
+    # Completed multi-session direction supports, but cannot independently
+    # create a trade. SMA5/SMA14 remain additional context when available.
     recent = active_recent_trend(candidate, rules)
     if recent:
-        bias = 'LONG' if recent['state'] == 'bullish' else 'SHORT'
-        reversal_side = 'SHORT' if bias == 'LONG' else 'LONG'
-        quote = candidate.get('market_quote') or {}
-        reversal = {**candidate, 'price': quote.get('ask' if reversal_side == 'LONG' else 'bid') or candidate.get('price')}
-        minimum = float(rules.get('countertrend_long_min_confidence' if reversal_side == 'LONG' else 'countertrend_short_min_confidence', .85))
-        if (float(candidate.get('confidence') or 0) >= minimum
-                and mean_reversion_setup(reversal, reversal_side, rules).get('approved')):
-            return reversal_side
-        return bias
-    trend = str((candidate.get('daily_trend_context') or {}).get('trend_state') or 'unknown').lower()
+        add('LONG' if recent['state']=='bullish' else 'SHORT', 1.0,
+            'recent_trend', 'completed multi-session trend', recent['state'])
+    short_term = str(trend.get('short_term_trend_state') or '').lower()
+    if short_term in {'bullish', 'bearish'}:
+        add('LONG' if short_term=='bullish' else 'SHORT', .5,
+            'short_term_trend', 'completed short-term trend/SMA context', short_term)
+
+    # Researcher's news bias is deliberately weak and cannot satisfy the
+    # independent market-evidence requirement by itself.
+    signal = str(candidate.get('signal') or '').lower()
+    if signal in {'bullish', 'bearish'}:
+        add('LONG' if signal=='bullish' else 'SHORT', .25, 'research_context',
+            'Researcher news bias (context only)', signal)
+
+    # Proximity to opposing structure reduces conviction, never serves as a
+    # standalone directional veto. Risk still owns target/payoff approval.
+    structure = trend.get('price_structure')
     quote = candidate.get('market_quote') or {}
-    directional = {**candidate, 'price': quote.get('ask' if side == 'LONG' else 'bid') or candidate.get('price')}
-    if side != 'HOLD' and continuation_setup(directional, side, rules, risk_rules).get('approved'):
-        return side
-    if (candidate.get('ai_analysis') or {}).get('reaction_assessment') == 'temporary':
-        mixed_allowed = trend == 'mixed' and rules.get('allow_mixed_trend_reversals', True)
-        if signal == 'bearish' and (trend == 'bullish' or mixed_allowed):
-            return 'LONG'
-        if signal == 'bullish' and (trend == 'bearish' or mixed_allowed):
-            return 'SHORT'
-        opposite = 'LONG' if signal == 'bearish' else 'SHORT'
-        opposite_candidate = {**candidate, 'price': quote.get('ask' if opposite == 'LONG' else 'bid') or candidate.get('price')}
-        if (trend in {'bullish', 'bearish'} and float(candidate.get('confidence') or 0) >= float(rules.get('countertrend_long_min_confidence' if opposite == 'LONG' else 'countertrend_short_min_confidence', .85))
-                and mean_reversion_setup(opposite_candidate, opposite, rules).get('approved')):
-            return opposite
-    return side
+    structure_reviews = {}
+    try:
+        atr = positive(trend.get('atr14'), 'ATR14')
+        for side in ('LONG', 'SHORT'):
+            entry = quote.get('ask' if side=='LONG' else 'bid') or candidate.get('price')
+            room = entry_structure_room(side, positive(entry, 'Entry'), atr, structure)
+            structure_reviews[side] = room
+            if room.get('available') and room.get('room_atr', 99) < .75:
+                penalty = .5 * (1-min(1.0, max(0.0, room['room_atr'])/.75))
+                opposing = 'SHORT' if side=='LONG' else 'LONG'
+                scores[side] = max(0.0, scores[side]-penalty)
+                evidence.append({'direction': side, 'points': -round(penalty, 3),
+                                 'family': 'support_resistance', 'signal': 'nearby opposing structure reduces conviction',
+                                 'detail': {'room_atr': round(room['room_atr'], 3),
+                                            'timeframe': (room.get('zone') or {}).get('timeframe'),
+                                            'zone': room.get('zone')}})
+    except (TypeError, ValueError, OverflowError):
+        pass
+    for side in ('LONG', 'SHORT'):
+        structure_reviews.setdefault(side, {'available': False, 'reason': 'Entry or ATR unavailable for support/resistance review.'})
+
+    ordered = sorted(scores, key=scores.get, reverse=True)
+    best, other = ordered
+    enough = scores[best] >= float(rules.get('direction_evidence_min_score', 1.5))
+    distinct = len(families[best]) >= 2 and bool(families[best] & {'post_news_reaction','latest_bar','intraday_structure','vwap','moving_averages','session_volume','opening_range'})
+    margin = scores[best]-scores[other] >= float(rules.get('direction_evidence_min_margin', .5))
+    side = best if enough and distinct and margin else 'HOLD'
+    reason = (f"Combined {len(families[best])} distinct evidence groups favor {best} "
+              f"(score {scores[best]:.2f} vs {scores[other]:.2f}); support/resistance and opposing signals are included." if side != 'HOLD' else
+              f"Market evidence remains mixed or incomplete (LONG {scores['LONG']:.2f}, SHORT {scores['SHORT']:.2f}); no side met the evidence, independence and separation thresholds.")
+    return {'side': side, 'source': 'combined_market_evidence' if side != 'HOLD' else 'insufficient_or_mixed_market_evidence',
+            'reason': reason,
+            'evidence': {'scores': {key: round(value, 3) for key,value in scores.items()},
+                         'evidence_groups': {key: sorted(value) for key,value in families.items()},
+                         'minimum_score': float(rules.get('direction_evidence_min_score', 1.5)),
+                         'minimum_margin': float(rules.get('direction_evidence_min_margin', .5)),
+                         'fresh_intraday': fresh, 'items': evidence,
+                         'recent_trend': recent, 'reaction': reaction,
+                         'support_resistance': structure_reviews,
+                         'volume_context': intraday if fresh else {'available': False, 'reason': 'Intraday evidence stale or market closed.'}}}
+
+
+def select_entry_side(candidate, rules, risk_rules=None):
+    """Compatibility wrapper returning the proposed side only."""
+    return propose_entry_direction(candidate, rules, risk_rules).get('side', 'HOLD')
 
 
 def positive(value: Any, name: str) -> float:
@@ -133,10 +260,6 @@ def mean_reversion_setup(candidate: dict, side: str, rules: dict) -> dict:
     if not reaction.get("available"):
         reasons.append("Conditional mean reversion requires a measured post-news reaction and reversal confirmation.")
         return result
-    if ai.get("reaction_assessment") != "temporary":
-        reasons.append("Research must identify the news reaction as temporary before fading it.")
-    if float(candidate.get("confidence") or 0) < float(rules.get("conditional_mean_reversion_min_confidence", 0.7)):
-        reasons.append("Research confidence is below the conditional mean reversion minimum.")
     try:
         atr = positive(trend.get("atr14"), "ATR14")
         anchor = positive(reaction.get("anchor"), "Pre-news anchor")
@@ -167,7 +290,8 @@ def mean_reversion_setup(candidate: dict, side: str, rules: dict) -> dict:
 
 def size_order(*, side: str, entry: float, atr: float, equity: float, cash: float,
                leverage: int, positions: list[dict], risk_rules: dict, execution_rules: dict,
-               sector: str | None = None, multiplier: float = 1, setup: dict | None = None, structure: dict | None = None) -> dict:
+               sector: str | None = None, multiplier: float = 1, setup: dict | None = None,
+               structure: dict | None = None, structure_assessment: dict | None = None) -> dict:
     """Risk sizing, then the smallest of units, margin, cash and portfolio caps."""
     entry, atr, equity = positive(entry, "Entry"), positive(atr, "ATR"), positive(equity, "Equity")
     if side not in {"LONG", "SHORT"} or leverage < 1 or int(leverage) != leverage:
@@ -193,7 +317,9 @@ def size_order(*, side: str, entry: float, atr: float, equity: float, cash: floa
     baseline = target
     target, target_evidence = structure_target(side, entry, target, atr, structure,
         mode='nearest' if reversion else risk_rules.get('structure_target_mode','range_boundary'),
-        range_months=risk_rules.get('structure_range_months',1), range_weeks=risk_rules.get('structure_range_weeks',4))
+        range_months=risk_rules.get('structure_range_months',1), range_weeks=risk_rules.get('structure_range_weeks',4),
+        include_recent_daily=not reversion)
+    target_evidence['entry_structure_assessment'] = structure_assessment or {'available': False}
     target_evidence['structure_state'] = ('unavailable' if not structure or not structure.get('available')
         else 'boundary_crossed' if target_evidence.get('entry_blocked') else
         'opposing_boundary' if target_evidence.get('zone') else 'no_opposing_boundary')
@@ -378,28 +504,59 @@ def recent_entry_requirements(candidate, side, rules):
     if not recent:
         return result
     bias = 'LONG' if recent['state'] == 'bullish' else 'SHORT'
+    if side not in {'LONG', 'SHORT'}:
+        result.update(bias=bias, countertrend=None,
+                      confidence_role='recent price direction is context; no trade side was proposed')
+        return result
     countertrend = side != bias
     result.update(bias=bias, countertrend=countertrend,
                   confidence_role='research_quality_threshold; not a probability for the selected trade direction')
     if countertrend:
-        setup = mean_reversion_setup(candidate, side, rules)
-        required = float(rules.get('countertrend_long_min_confidence' if side == 'LONG' else 'countertrend_short_min_confidence', .85))
+        reaction = candidate.get('news_reaction') or {}
+        setup = {'approved': False, 'framework': 'NEWS_REACTION_TREND_REVERSAL', 'reasons': []}
+        proposal = candidate.get('strategist_direction_evidence') or {}
+        proposal_evidence = proposal.get('evidence') or {}
+        direction_scores = proposal_evidence.get('scores') or {}
+        direction_groups = set((proposal_evidence.get('evidence_groups') or {}).get(side) or [])
+        fresh_market_groups = direction_groups & {
+            'post_news_reaction', 'latest_bar', 'intraday_structure', 'vwap',
+            'moving_averages', 'session_volume', 'opening_range',
+        }
+        combined_confirmation = (
+            proposal.get('side') == side
+            and float(direction_scores.get(side, 0) or 0) >= float(rules.get('direction_evidence_countertrend_min_score', 2.0))
+            and (('post_news_reaction' in fresh_market_groups) or len(fresh_market_groups) >= 2)
+        )
+        try:
+            sign = 1 if side == 'LONG' else -1
+            displacement = sign * (float(reaction['last']) - float(reaction['anchor']))
+            follow_through = sign * (float(reaction['last']) - float(reaction['previous']))
+            if reaction.get('available') and displacement > 0 and follow_through > 0:
+                setup.update(approved=True, displacement=displacement,
+                             follow_through=follow_through, reaction=reaction)
+            else:
+                setup['reasons'].append('Fresh post-news price displacement and follow-through do not confirm the selected reversal direction.')
+        except (KeyError, TypeError, ValueError, OverflowError):
+            setup['reasons'].append('Fresh post-news reaction evidence is unavailable for the selected reversal direction.')
+        if combined_confirmation:
+            setup.update(approved=True, framework='COMBINED_MARKET_EVIDENCE_REVERSAL',
+                         confirmation_source='strategist_combined_market_evidence',
+                         score=float(direction_scores.get(side, 0)),
+                         evidence_groups=sorted(fresh_market_groups))
+        required = 0.0
         result['setup'] = setup
         measured = bool(setup.get('approved'))
         result['confirmation_status'] = 'confirmed' if measured else 'awaiting_measurement'
         if not setup.get('approved'):
-            result['reasons'].append('Entry opposes the recent price trend without a confirmed measured reversal.')
+            result['reasons'].append('Entry opposes the recent price trend without a confirmed post-news market reversal.')
             result['reasons'].extend(setup['reasons'])
+        elif combined_confirmation:
+            result['confirmation_message'] = (' Countertrend review passed from the Strategist\'s combined fresh market evidence; '
+                'Risk Manager still evaluates the selected direction, protection, target and payoff.')
     else:
-        effective, _ = adjusted_rules(candidate, side, rules)
-        required = float(effective.get('min_confidence', .7))
-        signal = candidate.get('signal')
-        news_side = 'LONG' if signal == 'bullish' else 'SHORT' if signal == 'bearish' else 'HOLD'
-        if news_side != side:
-            result['entry_confirmation'] = confirmation(candidate, side, {**rules, 'volume_confirmation_enabled': True})
-            result['confirmation_status'] = 'confirmed' if result['entry_confirmation']['qualified'] else 'awaiting_measurement'
-            if not result['entry_confirmation']['qualified']:
-                result['reasons'].append('Recent price trend opposes the research direction; fresh direction-aligned RVOL/VWAP and completed-bar follow-through are required before entry.')
+        # Direction has already been selected from post-news/session price data;
+        # Researcher disagreement is measured and logged, not a second gate.
+        result['confirmation_status'] = 'market_direction_selected'
     if result['confirmation_status'] != 'not_required':
         if not result['auto_confirm_enabled']:
             result['confirmation_status'] = 'automatic_confirmation_disabled'
@@ -407,9 +564,9 @@ def recent_entry_requirements(candidate, side, rules):
             result['confirmation_message'] = ' Strategist auto-confirm OFF: entry held for review; confirmation is not bypassed.'
         elif result['confirmation_status'] == 'confirmed':
             result['confirmation_message'] = ' Strategist auto-confirm ON: measured entry confirmation passed automatically; confidence, risk and execution gates still apply.'
+        elif result['confirmation_status'] == 'market_direction_selected':
+            result['confirmation_message'] = ' Strategist direction is based on measured market reaction; Researcher bias remains comparison context.'
         else:
             result['confirmation_message'] = ' Strategist auto-confirm ON: awaiting measured entry confirmation; no entry authorized by this confirmation check.'
-    result['required_confidence'] = required
-    if float(candidate.get('confidence') or 0) < required:
-        result['reasons'].append(f'Research quality confidence is below the {required:.1%} threshold; it is not treated as a probability for the selected direction.')
+    result['required_confidence'] = 0.0
     return result

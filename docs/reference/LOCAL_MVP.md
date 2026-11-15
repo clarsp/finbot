@@ -1,6 +1,12 @@
 # Finbot operating contract
 
-The objective is positive net returns with explicit loss and exposure limits. This implementation is a versioned **demo experiment**, not evidence of profitability. The latest source strategy version is `news_reaction_v5`; see [CONTEXT.md](CONTEXT.md) for deployment state.
+The objective is a **news-triggered, short-horizon analysis** of stock and ETF trades. A news catalyst prompts company research; company fundamentals assess catalyst relevance and strength, while observed market direction and structure determine whether LONG, SHORT, or HOLD is justified and how to enter. Risk checks protection, structure-capped target, cost-inclusive payoff, and portfolio exposure. This is not a continuous trend scanner. Current directional reassessment defaults to 48 hours and can be brought forward by the forecast horizon; elapsed time does not force a close. Positive net expectancy and improved success rates have not been established. This is a versioned **demo experiment**. Current source versions are application `7` and entry workflow `news_reaction_v7`; see [CONTEXT.md](CONTEXT.md) for deployment state.
+
+## Version 7: combined evidence and risk ownership
+
+The Researcher records its news-based view and evidence. The Strategist chooses LONG/SHORT/HOLD from combined market evidence. Completed post-news displacement has the greatest weight; fresh candle direction, intraday structure, VWAP, EMA and relative-volume direction combine with recent and short-term trends. Default direction score threshold is 1.5 with a 0.5 minimum margin; a recent-trend countertrade needs either post-news confirmation or at least two fresh market signal groups and a score of 2.0. These are explicit decision thresholds, not calibrated probabilities. Researcher bias contributes only 0.25 and cannot satisfy the market-evidence requirement. Nearby support/resistance lowers conviction in its opposing direction but is not an automatic veto. Decision evidence, component scores, groups and thresholds are saved on each analysis. Relevant neutral or low-confidence Researcher output can proceed; clearly irrelevant or unavailable research cannot. Risk Manager assesses only the Strategist's chosen side: structure, breakout confirmation, protection, positive estimated net payoff after costs, portfolio fit, and permitted leverage. Risk does not reverse direction. A 0 minimum reward/risk default removes that ratio as a per-trade veto; positive net target, loss budgets, broker eligibility and portfolio limits remain hard checks. Execution preflight is not submission; fresh strategy, quote, account, and risk checks run again at submission.
+
+**Evaluation criteria:** measure positive-trade rate alongside aggregate broker-reported net P&L, average win/loss, drawdown, and holding time. Segment by Strategist direction, Researcher bias, market-reaction direction, catalyst type and strategy framework. The 48-hour value schedules reassessment; it is not an automatic exit. A per-trade reward/risk ratio is recorded as context, not treated as a forecast or substitute for those outcomes.
 
 ## Candidate and research workflow
 
@@ -26,7 +32,7 @@ The underlying exchange state and eToro state are stored separately. An availabl
 
 ## Two-direction strategies
 
-**Directional news:** bullish research proposes LONG, bearish research proposes SHORT. Structural or uncertain news is not automatically reversed just because the daily trend disagrees. Existing confidence and company-evidence gates apply. Opposing daily trends require the configured countertrend confidence and receive half the normal risk budget; mixed/unavailable trends receive half risk. Missing optional data does not masquerade as a research rejection.
+**News-triggered market reaction:** bullish/bearish research records a general view, not an entry direction. Strategist uses completed post-news price movement and follow-through, then fresh intraday evidence when the post-news sample is unavailable. The same measured market evidence can select a direction opposite the Researcher. Researcher confidence is not interpreted as a probability of trade success and is not a direction gate. A trade opposing the recent multi-session price direction requires fresh post-news displacement and follow-through and receives reduced risk allocation. SMA5/SMA14 and longer trend remain recorded context; they do not independently override fresh market reaction. If evidence is stale, mixed or unavailable, Strategist holds.
 
 Directional entries use a stop 2×ATR14 from entry and a target 1.5 times that stop distance by default. LONG stop/target are below/above entry; SHORT stop/target are above/below entry. After the actual fill is reported, these offsets are applied to the fill and broker protection is updated when necessary. A PATCH acknowledgment is not confirmation that the levels changed.
 
@@ -49,7 +55,7 @@ Notes carry `STRATEGY: CONDITIONAL_MEAN_REVERSION; ENTRY_ZONE: ... to ...; SOURC
 
 eToro must confirm a tradeable USD stock/ETF, the proposed direction, account equity/cash, complete positions, and a fresh eToro bid/ask quote. LONG uses ask; SHORT uses bid. Yahoo never silently substitutes for an execution quote. Unavailable execution inputs block that order while research can continue.
 
-The Risk Manager calculates units as the smallest capacity permitted by:
+The Risk Manager tests the Strategist's leverage and then progressively lower integer leverage values, selecting the first configuration that satisfies all gates. It never raises the Strategist's leverage ceiling or tightens the structural stop to force approval. At each leverage it calculates units as the smallest capacity permitted by:
 
 1. Per-trade risk budget divided by entry-to-stop distance.
 2. Remaining aggregate marked stop-risk capacity.
@@ -61,13 +67,13 @@ The Risk Manager calculates units as the smallest capacity permitted by:
 
 Risk defaults: 0.5% equity per trade, 2% aggregate nominal stop risk, 100% total gross exposure, 10% single-position exposure, 30 open positions (or `FINBOT_MAX_OPEN_POSITIONS`), and leverage 2. The extra stress scenario assumes a 5% adverse gap and permits at most 10% equity stressed loss. These are configurable scenarios, not guarantees against larger losses. Sector checking is off until complete sector labels are supplied; enabling it makes missing labels an explicit execution dependency.
 
-Costs reserve the observed spread, configured round-trip cost (10 bps), and financing estimate (8% annualized) for the holding horizon. The eToro what-if cost endpoint is used when available; explicit USD opening fees are reserved additionally. If unavailable, the configured estimate is labeled as an estimate. Estimated target payoff must cover costs and minimum reward/risk. Market slippage can exceed an intended cap: confirmed fills over either cap raise a review; discretionary closure additionally requires the conservative net-profit guard. Existing historical positions are not resized retroactively.
+Costs reserve the observed spread, configured round-trip cost (10 bps), and financing estimate (8% annualized) for the holding horizon. The eToro what-if cost endpoint is used when available; explicit USD opening fees are reserved additionally. If unavailable, the configured estimate is labeled as an estimate. Estimated target payoff must remain positive after costs; v6 defaults minimum reward/risk to zero rather than requiring a 1:1 ratio per trade. Cost-inclusive stop loss, portfolio exposure, position limits and broker execution rules remain binding. Market slippage can exceed an intended cap: confirmed fills over either cap raise a review; discretionary closure additionally requires the conservative net-profit guard. Existing historical positions are not resized retroactively.
 
 Each lifecycle shows the formula, per-constraint maximum units, selected quantity, limiting constraint, margin, notional, stop risk and estimated costs. Each submission snapshots rules, strategy/prompt version, model, confidence, holding policy, quote source/time, and a durable request reference.
 
 ## Submission and position management
 
-Demo automation defaults enabled for a new database; existing user preferences are preserved. The checkbox remains on after submission. Two orders per research cycle is the default Execution limit. Every candidate is freshly reviewed at submission, including a strict `execution_ready=True` requirement and an empty execution-error list. An earlier accepted thesis cannot bypass a fresh risk failure.
+Demo automation defaults enabled for a new database; existing user preferences are preserved. The checkbox remains on after submission. Two orders per research cycle is the default Execution limit. Execution's analysis preflight may report `ready`, meaning only that the candidate is ready for fresh final checks; it records `broker_order_submitted=false`. The submission path then refreshes quote, strategy, account and risk, and requires strict `execution_ready=True` with no execution errors. An earlier accepted thesis cannot bypass a fresh risk failure.
 
 Account operations share a renewable database lease. A lifecycle is atomically marked SUBMITTING with its stable request reference before sending. Acknowledgments remain SUBMITTED_PENDING_RECONCILIATION. Network/server/timeout ambiguity retains the intent for broker order lookup; it is not automatically retried. Known protection mismatches do not freeze unrelated orders. Unknown order existence and unverifiable aggregate risk remain real dependencies on new account risk.
 
@@ -126,7 +132,13 @@ New entries use `daily_weekly_monthly_v2` with up to five years of completed
 adjusted daily bars. Daily swing zones use 120 sessions, pivots confirmed by
 two later bars, and at least two pivots separated by five bars within 0.25 ATR.
 Weekly highs/lows (104 periods) and monthly highs/lows (60 periods) provide
-additional potential barriers. Current-period extremes use completed daily
+additional potential barriers. Entry proximity is recorded across daily,
+weekly, and monthly zones, with recent daily zones highlighted; the nearest
+daily swing alone is not a direction veto. For new directional entries, a
+confirmed daily swing from the previous 35 days can cap the initial target
+when it lies ahead of entry. Risk Manager evaluates the selected target, stop,
+costs, and net payoff against these levels; an unusable target can fail payoff
+gates, but structure proximity alone does not decide direction. Current-period extremes use completed daily
 bars only; their evolving status and source-through date are recorded rather
 than presented as confirmed swing resistance/support. Directional production
 uses the outer monthly range: the highest high for LONG or lowest low for SHORT
@@ -136,7 +148,8 @@ falls back to the earlier nearest-level rule. The selected boundary caps the
 initial ATR target with a 0.1 daily ATR buffer; it never extends that initial
 target. Nearby levels remain recorded breakout obstacles, not automatic ceilings.
 A quote already beyond the monthly boundary does not silently authorize chasing
-a new high/low; normal directional and net-return checks apply. These levels
+a new high/low. Strategist passes the crossed-boundary evidence; Risk Manager
+owns confirmation and applies the normal protection and net-return checks. These levels
 are historical evidence, not a prediction of a successful breakout. Intraday
 structure is not yet included. Mean reversion retains its anchor and nearest cap.
 The nearest-level production mode remains selectable in the Risk Manager.
@@ -356,9 +369,10 @@ Existing 70% confidence, >1.25 ATR excursion, >=0.2 ATR recovery/turning close a
 countertrend confidence. Missing reversal evidence does not authorize an entry.
 
 `fresh_boundary_entries_enabled=true` allows directional continuation beyond a
-recorded monthly/weekly boundary only when at least two completed post-event
-closes and the executable entry hold beyond the boundary plus 0.1 ATR, with the
-latest close progressing in the trade direction. Direction-aligned confidence
+recorded monthly/weekly boundary only when Risk Manager confirms at least two
+completed post-event closes and that the executable entry holds beyond the
+boundary plus 0.1 ATR, with the latest close progressing in the trade direction.
+Strategist supplies the boundary context; Risk owns this confirmation. Direction-aligned confidence
 and existing portfolio checks still apply. These entries retain ATR stops and
 the <=3 ATR baseline target, capped by an actual opposing level ahead when one
 exists. Missing structure is distinct from an observed crossed boundary and

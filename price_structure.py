@@ -4,29 +4,61 @@ import pandas as pd
 
 
 def entry_structure_room(side, entry, atr, structure, minimum_atr=.75):
-    """Measure room to the nearest confirmed opposing daily swing, symmetrically."""
+    """Summarize opposing structure across horizons; proximity is evidence, not a veto."""
     evidence = {"available": False, "side": side, "minimum_room_atr": minimum_atr,
-                "qualified": True, "reason": "Confirmed opposing structure unavailable."}
+                "qualified": True, "blocking": False,
+                "reason": "Confirmed opposing structure unavailable."}
     try:
         sign = 1 if side == "LONG" else -1
         key = "resistance" if side == "LONG" else "support"
-        zones = [z for z in (structure or {}).get(key, [])
-                 if z.get("kind") in (None, "confirmed_swing_zone") and z.get("timeframe") in (None, "daily")]
-        ahead = [z for z in zones if sign * (float(z["low"] if sign == 1 else z["high"]) - float(entry)) >= 0]
-        if not ahead or not math.isfinite(float(atr)) or float(atr) <= 0:
+        if not math.isfinite(float(atr)) or float(atr) <= 0:
             return evidence
+        entry, atr = float(entry), float(atr)
         edge = lambda z: float(z["low"] if sign == 1 else z["high"])
-        zone = min(ahead, key=lambda z: sign * (edge(z) - float(entry)))
-        distance = sign * (edge(zone) - float(entry))
-        room_atr = distance / float(atr)
-        qualified = room_atr >= float(minimum_atr)
-        return {"available": True, "side": side, "boundary": key, "zone": zone,
-                "entry": float(entry), "distance": distance, "room_atr": room_atr,
-                "minimum_room_atr": float(minimum_atr), "qualified": qualified,
-                "reason": (f"{room_atr:.2f} ATR room to nearest confirmed {key}; minimum {float(minimum_atr):.2f} ATR."
-                           if qualified else
-                           f"Entry deferred: only {room_atr:.2f} ATR room to nearest confirmed {key}; minimum {float(minimum_atr):.2f} ATR or a measured break/retest is required.")}
-    except (KeyError, TypeError, ValueError, OverflowError):
+        as_of = pd.Timestamp((structure or {}).get("as_of")) if (structure or {}).get("as_of") else None
+        horizons = {}
+        eligible = []
+        for zone in (structure or {}).get(key, []):
+            timeframe = str(zone.get("timeframe") or "daily").lower()
+            if timeframe not in {"daily", "weekly", "monthly"}:
+                continue
+            if timeframe == "daily" and zone.get("kind") not in (None, "confirmed_swing_zone"):
+                continue
+            level = edge(zone)
+            signed_distance = sign * (level - entry)
+            if signed_distance < 0:
+                continue
+            observed = zone.get("last_confirmed_at") or zone.get("source_through")
+            age_days = None
+            if observed and as_of is not None:
+                stamp = pd.Timestamp(observed)
+                if stamp.tzinfo and as_of.tzinfo:
+                    stamp = stamp.tz_convert(as_of.tz)
+                elif stamp.tzinfo:
+                    stamp = stamp.tz_localize(None)
+                elif as_of.tzinfo:
+                    as_of = as_of.tz_localize(None)
+                age_days = max(0.0, (as_of - stamp).total_seconds() / 86400)
+            item = {"zone": zone, "level": level, "distance": signed_distance,
+                    "room_atr": signed_distance / atr, "age_days": age_days}
+            eligible.append((timeframe, item))
+        for timeframe in ("daily", "weekly", "monthly"):
+            candidates = [item for tf, item in eligible if tf == timeframe]
+            if candidates:
+                horizons[timeframe] = min(candidates, key=lambda item: item["distance"])
+        if not horizons:
+            return evidence
+        nearest = min((item for item in horizons.values()), key=lambda item: item["distance"])
+        recent_daily = [item for tf, item in eligible
+                        if tf == "daily" and item["age_days"] is not None and item["age_days"] <= 35]
+        recent = min(recent_daily, key=lambda item: item["distance"]) if recent_daily else None
+        return {"available": True, "side": side, "boundary": key, "entry": entry,
+                "distance": nearest["distance"], "room_atr": nearest["room_atr"],
+                "zone": nearest["zone"], "nearest_by_timeframe": horizons,
+                "recent_daily_within_35_days": recent, "eligible_zone_count": len(eligible),
+                "minimum_room_atr": float(minimum_atr), "qualified": True,
+                "blocking": False, "reason": "Multi-horizon structure retained for Risk Manager target and payoff assessment."}
+    except (KeyError, TypeError, ValueError, OverflowError, pd.errors.OutOfBoundsDatetime):
         return evidence
 
 
@@ -69,7 +101,8 @@ def daily_structure(bars):
             "as_of": frame.index[-1].isoformat(), **zones}
 
 
-def structure_target(side, entry, baseline, atr, structure, *, mode="nearest", range_months=1, range_weeks=4):
+def structure_target(side, entry, baseline, atr, structure, *, mode="nearest", range_months=1, range_weeks=4,
+                     include_recent_daily=False):
     """Cap at the near edge of the nearest opposing zone, buffered by .1 ATR.
 
     A zone containing entry blocks a new entry rather than being skipped.
@@ -78,7 +111,8 @@ def structure_target(side, entry, baseline, atr, structure, *, mode="nearest", r
     if mode not in {'nearest', 'range_boundary'}:
         raise ValueError('Unknown structure target mode.')
     if mode == 'range_boundary':
-        return range_boundary_target(side, entry, baseline, atr, structure, range_months, range_weeks)
+        return range_boundary_target(side, entry, baseline, atr, structure, range_months, range_weeks,
+                                     include_recent_daily=include_recent_daily)
     sign = 1 if side == "LONG" else -1
     evidence = {"baseline_target": baseline, "selected_target": baseline,
                 "adjusted": False, "mode": "nearest", "structure": structure or {"available": False}}
@@ -96,7 +130,7 @@ def structure_target(side, entry, baseline, atr, structure, *, mode="nearest", r
     return baseline, evidence
 
 
-def range_boundary_target(side, entry, baseline, atr, structure, months=1, weeks=4):
+def range_boundary_target(side, entry, baseline, atr, structure, months=1, weeks=4, *, include_recent_daily=False):
     """Use the outer recent monthly boundary; nearer levels remain obstacles.
 
     Current month + N preceding calendar months, using completed bars only.
@@ -144,12 +178,48 @@ def range_boundary_target(side, entry, baseline, atr, structure, months=1, weeks
     boundary = max(candidates, key=lambda z:sign*edge(z))
     capped = edge(boundary)-sign*.1*atr
     target = baseline if sign*(baseline-capped)<=0 else capped
+    range_target = target
+    recent_daily_zone = None
+    if include_recent_daily:
+        recent_daily = []
+        for zone in zones:
+            if zone.get('timeframe') != 'daily' or zone.get('kind') not in (None, 'confirmed_swing_zone'):
+                continue
+            observed = zone.get('last_confirmed_at')
+            if not observed:
+                continue
+            stamp = pd.Timestamp(observed)
+            reference = as_of
+            if stamp.tzinfo and reference.tzinfo:
+                stamp = stamp.tz_convert(reference.tz)
+            elif stamp.tzinfo:
+                stamp = stamp.tz_localize(None)
+            elif reference.tzinfo:
+                reference = reference.tz_localize(None)
+            age_days = (reference-stamp).total_seconds()/86400
+            if not 0 <= age_days <= 35:
+                continue
+            level = float(zone['low'] if sign == 1 else zone['high'])
+            distance = sign*(level-entry)
+            if distance >= 0 and sign*(level-entry) < sign*(target-entry):
+                recent_daily.append((distance, zone, level, age_days))
+        if recent_daily:
+            _, recent_daily_zone, level, age_days = min(recent_daily, key=lambda item:item[0])
+            recent_cap = level-sign*.1*atr
+            target = recent_cap
+            evidence['recent_daily_age_days'] = age_days
+            if sign*(recent_cap-entry) <= 0:
+                evidence.update(entry_blocked=True,
+                    entry_block_reason='Recent confirmed daily structure leaves no valid target clearance after the ATR buffer.')
     obstacles=[z for z in zones if sign*(edge(z)-entry)>=0 and sign*(target-edge(z))>0]
     # A boundary behind entry intentionally fails normal directional/net gates;
     # the policy does not silently authorize a new monthly breakout.
     evidence.update(selected_target=target, adjusted=target!=baseline, zone=boundary,
         boundary_timeframe='monthly' if monthly else 'weekly', buffer_atr=.1,
         crossed_obstacles=obstacles, requires_nearby_breakout=bool(obstacles),
+        range_boundary_target=range_target,
+        selected_target_source='recent_confirmed_daily_swing' if recent_daily_zone else 'recent_range_boundary',
+        recent_daily_zone=recent_daily_zone,
         breakout_assumption='Existing directional strategy approval; closer levels may fail to break.',
         formula='ATR target capped at the outer recent monthly range (weekly fallback); nearer levels recorded as obstacles.')
     if sign*(edge(boundary)-entry)<=0:

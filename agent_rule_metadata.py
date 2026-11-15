@@ -75,18 +75,17 @@ AGENT_RULE_HELP = {'profit_review_exits_enabled': 'Allow a news or sizing review
  'conditional_mean_reversion_confirmation_atr': 'Required completed-bar recovery from the post-news extreme '
                                                 'before entering the reversal.',
  'allow_mixed_trend_reversals': 'Allow measured temporary dips/rallies to reverse in a mixed daily trend, using half the normal risk budget. Reversal confirmation remains required.',
- 'fresh_boundary_entries_enabled': 'Allow directional continuation beyond an observed monthly/weekly boundary only after two completed post-event closes hold beyond it with follow-through. ATR protection and positive net payoff still apply.',
- 'short_term_trend_enabled': 'Require the proposed direction to agree with close/SMA5/SMA14, unless a measured reversal setup is confirmed. Applies symmetrically to LONG and SHORT.',
- 'structure_entry_room_enabled': 'Defer entries aimed directly into a nearby confirmed daily support/resistance zone. Applies symmetrically to LONG and SHORT.',
- 'structure_min_room_atr': 'Minimum ATR14 room to the nearest confirmed opposing daily swing before entry. Default 0.75 ATR.',
+ 'fresh_boundary_entries_enabled': 'Pass measured boundary-crossing and completed-bar follow-through evidence to Risk Manager for entry, protection, and payoff assessment.',
+ 'short_term_trend_enabled': 'Use the completed close/SMA5/SMA14 direction as evidence for the Strategist alternate-side review. It does not independently authorize a trade.',
+ 'structure_entry_room_enabled': 'Include nearby daily, weekly, and monthly opposing structure in Strategist evidence and Risk Manager payoff review. Structure proximity alone does not veto direction.',
+ 'structure_min_room_atr': 'Reference distance, in ATR14 units, shown alongside multi-horizon structure. It does not independently block entry.',
  'speed_ranking_enabled': 'Use beta and ATR percentage only to rank otherwise approved opportunities; they never select trade direction.',
  'preferred_beta': 'Reference beta for opportunity-speed reporting. Beta does not authorize a trade or relax a directional gate.',
  'avoid_opening_minutes': 'Defer ordinary entries until this many regular-session minutes have completed so the opening range can form. Default 15.',
  'minimum_session_remaining_minutes': 'Do not open an ordinary intraday thesis with fewer regular-session minutes remaining. Default 30.',
  'high_beta_size_threshold': 'Above this beta, Risk Manager reduces allocation; it never increases allocation for high beta.',
  'high_beta_minimum_multiplier': 'Smallest allocation multiplier allowed for a high-beta candidate before ordinary portfolio caps are applied.',
- 'conditional_mean_reversion_min_confidence': 'Research confidence required for a temporary news reaction; '
-                                              'technical distance never overrides it.',
+ 'conditional_mean_reversion_min_confidence': 'Legacy setting retained for saved configurations; v6 direction does not use Researcher confidence as a trade-direction gate.',
  'conditional_mean_reversion_stop_cushion_atr': 'Place the protective stop this many ATR units beyond the '
                                                 'measured news-reaction extreme.',
  'max_research_age_hours': 'A manual candidate older than this needs fresh research before submission.',
@@ -99,19 +98,16 @@ AGENT_RULE_HELP = {'profit_review_exits_enabled': 'Allow a news or sizing review
  'estimated_financing_annual_pct': 'Fallback annual financing-rate estimate used over the planned holding '
                                    'period.',
  'enabled': 'Whether this agent participates in analysis cycles.',
- 'min_confidence': 'Minimum confidence, from 0.0 to 1.0, needed to pass this decision gate.',
+ 'min_confidence': 'Researcher confidence is retained for comparison and reporting; it does not gate a relevant catalyst or represent the probability of trade success.',
  'allowed_sectors': 'Research candidates outside these sectors are rejected.',
  'max_fetch_per_cycle': 'Maximum number of unique feed candidates analyzed per cycle. The pool rotates '
                         'across cycles; with OpenAI enabled, each candidate may use a research call and a '
                         'separate risk trend-review call.',
  'include_market_fundamentals': 'Fetch Yahoo Finance company statements for strategist checks and include '
                                 'them in OpenAI research when enabled.',
- 'fundamental_confirmation_min_confidence': 'Minimum confidence when at least three company metrics and a '
-                                            'directly matched headline support the proposed direction.',
- 'countertrend_short_min_confidence': 'Minimum confidence for a short that conflicts with strong '
-                                      'fundamentals or company-specific bullish news.',
- 'countertrend_long_min_confidence': 'Minimum confidence for a long that conflicts with weak fundamentals or '
-                                     'company-specific bearish news.',
+ 'fundamental_confirmation_min_confidence': 'Legacy setting retained for saved configurations; v6 records fundamentals as context and does not use them to gate market-selected direction.',
+ 'countertrend_short_min_confidence': 'Legacy setting retained for saved configurations; v6 requires measured post-news price confirmation for a market reversal.',
+ 'countertrend_long_min_confidence': 'Legacy setting retained for saved configurations; v6 requires measured post-news price confirmation for a market reversal.',
  'conditional_mean_reversion_min_atr_multiple': 'Minimum measured post-news excursion from the pre-news '
                                                 'price, in ATR14 multiples. A temporary news assessment and '
                                                 'completed-bar reversal confirmation are also required.',
@@ -152,8 +148,7 @@ AGENT_RULE_HELP = {'profit_review_exits_enabled': 'Allow a news or sizing review
  'openai_trend_review_enabled': 'After strategy approval, request an independent OpenAI review of Yahoo '
                                 'price trends over 1 hour, 24 hours, this week, this year, and 5 years. This '
                                 'uses additional API tokens.',
- 'trend_opposition_min_confidence': 'Reject a proposed position when the OpenAI trend review strongly '
-                                    'opposes it at or above this confidence.',
+ 'trend_opposition_min_confidence': 'Legacy setting retained for saved configurations; a Risk trend review records context but cannot reverse or veto the Strategist direction.',
  'paper_trading_only': 'Controls the local simulator. When eToro is the selected broker, approved trades are '
                        'sent to the configured eToro demo endpoint; live orders remain blocked.',
  'max_trade_value': 'Maximum paper capital allocation for one trade.',

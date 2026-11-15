@@ -19,7 +19,8 @@ from functools import wraps
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
-from trading_workflow import VERSION as WORKFLOW_VERSION, MANAGED_VERSIONS, size_order, mean_reversion_setup, reaction_from_bars, exit_reason, select_entry_side, continuation_setup, recent_entry_requirements
+from app_version import APP_VERSION
+from trading_workflow import VERSION as WORKFLOW_VERSION, MANAGED_VERSIONS, size_order, mean_reversion_setup, reaction_from_bars, exit_reason, select_entry_side, propose_entry_direction, continuation_setup, recent_entry_requirements
 import workflow_store
 import broker_recovery
 import performance_analysis
@@ -85,6 +86,9 @@ DEFAULT_AGENT_RULES: Dict[str, Dict[str, Any]] = {
         "enabled": True,
         "status": "idle",
         "min_confidence": 0.7,
+        "direction_evidence_min_score": 1.5,
+        "direction_evidence_min_margin": 0.5,
+        "direction_evidence_countertrend_min_score": 2.0,
         "recent_trend_enabled": True,
         "trend_auto_confirm_enabled": True,
         "volume_confirmation_enabled": True,
@@ -155,7 +159,7 @@ DEFAULT_AGENT_RULES: Dict[str, Dict[str, Any]] = {
         "structure_target_mode": "range_boundary",
         "structure_range_months": 1,
         "structure_range_weeks": 4,
-        "minimum_reward_risk": 1.0,
+        "minimum_reward_risk": 0.0,
         "news_max_hold_hours": 48.0,
         "mean_reversion_max_hold_hours": 24.0,
         "estimated_roundtrip_cost_bps": 10.0,
@@ -239,7 +243,8 @@ def load_news_reaction(symbol: str, headlines: list) -> dict:
     reports = []
     for category, pattern in [('earnings', r'\b(earnings|results)\b'), ('guidance', r'\b(guidance|forecast|spending)\b'),
             ('regulatory', r'\b(approval|recall|regulator)\b'), ('legal', r'\b(lawsuit|court|settlement)\b'),
-            ('transaction', r'\b(merger|acquisition|takeover)\b')]:
+            ('transaction', r'\b(merger|acquisition|takeover)\b'),
+            ('price_action', r'\b(how low can|sell[- ]?off|slump|plunge|tumble|shares? (?:fall|fell|drop|dropped|slide|slid)|stock (?:falls?|fell|drops?|dropped|slides?|slid|declines?|declined))\b')]:
         for article in headlines:
             if re.search(pattern, str(article.get('title') or ''), re.IGNORECASE):
                 timestamp = newest_known_article_time([article])
@@ -573,7 +578,7 @@ def ensure_db() -> None:
         CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, avatar TEXT NOT NULL DEFAULT 'account_circle', is_admin INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sector TEXT NOT NULL, signal TEXT NOT NULL, catalyst TEXT NOT NULL, confidence REAL NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS news_articles (id INTEGER PRIMARY KEY AUTOINCREMENT, article_key TEXT NOT NULL UNIQUE, ticker TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', published_at TEXT, fetched_at TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', relevance_status TEXT NOT NULL DEFAULT 'unreviewed', relevance_tickers TEXT NOT NULL DEFAULT '', relevance_reason TEXT NOT NULL DEFAULT '', relevance_analyzed_at TEXT);
-        CREATE TABLE IF NOT EXISTS trades (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, symbol TEXT NOT NULL, side TEXT NOT NULL, leverage REAL NOT NULL, exit_target REAL NOT NULL, status TEXT NOT NULL, notes TEXT, allocated_capital REAL NOT NULL DEFAULT 0, entry_price REAL, current_price REAL, quantity REAL NOT NULL DEFAULT 0, realized_pnl REAL NOT NULL DEFAULT 0, closed_at TEXT, company_name TEXT NOT NULL DEFAULT '', stop_loss_price REAL, take_profit_price REAL, broker_order_id TEXT, broker_position_id TEXT, broker_fill_price REAL, broker_fill_units REAL, broker_fees REAL, stop_state TEXT NOT NULL DEFAULT 'unknown', reconciliation_status TEXT NOT NULL DEFAULT 'unverified', signal_timestamp TEXT, signal_provider TEXT, quote_provider TEXT, quote_timestamp TEXT);
+        CREATE TABLE IF NOT EXISTS trades (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, symbol TEXT NOT NULL, side TEXT NOT NULL, leverage REAL NOT NULL, exit_target REAL NOT NULL, status TEXT NOT NULL, notes TEXT, allocated_capital REAL NOT NULL DEFAULT 0, entry_price REAL, current_price REAL, quantity REAL NOT NULL DEFAULT 0, realized_pnl REAL NOT NULL DEFAULT 0, closed_at TEXT, company_name TEXT NOT NULL DEFAULT '', stop_loss_price REAL, take_profit_price REAL, broker_order_id TEXT, broker_position_id TEXT, broker_fill_price REAL, broker_fill_units REAL, broker_fees REAL, stop_state TEXT NOT NULL DEFAULT 'unknown', reconciliation_status TEXT NOT NULL DEFAULT 'unverified', signal_timestamp TEXT, signal_provider TEXT, quote_provider TEXT, quote_timestamp TEXT, application_version TEXT);
         CREATE TABLE IF NOT EXISTS trade_events (id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER NOT NULL REFERENCES trades(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, stage TEXT NOT NULL, agent_name TEXT NOT NULL, status TEXT NOT NULL, decision TEXT NOT NULL, message TEXT NOT NULL, details TEXT NOT NULL DEFAULT '{}');
         CREATE TABLE IF NOT EXISTS risk_events (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, pnl REAL NOT NULL, volatility REAL NOT NULL, action TEXT NOT NULL, details TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS agent_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_name TEXT NOT NULL UNIQUE, rules_json TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -607,7 +612,7 @@ def ensure_db() -> None:
         "broker_fill_units": "REAL", "broker_fees": "REAL", "stop_state": "TEXT NOT NULL DEFAULT 'unknown'",
         "reconciliation_status": "TEXT NOT NULL DEFAULT 'unverified'", "signal_timestamp": "TEXT",
         "signal_provider": "TEXT", "quote_provider": "TEXT", "quote_timestamp": "TEXT",
-        "strategy_version": "TEXT", "policy_json": "TEXT NOT NULL DEFAULT '{}'",
+        "strategy_version": "TEXT", "application_version": "TEXT", "policy_json": "TEXT NOT NULL DEFAULT '{}'",
         "order_reference": "TEXT", "opened_at": "TEXT", "close_rate": "REAL",
         "config_json": "TEXT NOT NULL DEFAULT '{}'",
     }.items():
@@ -717,6 +722,30 @@ def ensure_db() -> None:
                     "UPDATE agent_rules SET rules_json = ?, updated_at = CURRENT_TIMESTAMP WHERE agent_name = ?",
                     (serialized_rules, agent_name),
                 )
+    # v6 no longer treats a per-trade reward/stop ratio as a directional
+    # forecast. Migrate the documented legacy default once, while preserving
+    # any separately configured value.
+    risk_ratio_migration = conn.execute(
+        "SELECT value FROM app_settings WHERE key = 'news_reaction_v6_reward_risk_migration'"
+    ).fetchone()
+    if not risk_ratio_migration:
+        risk_row = conn.execute(
+            "SELECT rules_json FROM agent_rules WHERE agent_name = 'risk_manager'"
+        ).fetchone()
+        saved_risk_rules = json.loads(risk_row['rules_json']) if risk_row else {}
+        try:
+            legacy_reward_risk = float(saved_risk_rules.get('minimum_reward_risk', 0))
+        except (TypeError, ValueError, OverflowError):
+            legacy_reward_risk = None
+        if legacy_reward_risk == 1.0:
+            saved_risk_rules['minimum_reward_risk'] = 0.0
+            conn.execute(
+                "UPDATE agent_rules SET rules_json = ?, updated_at = CURRENT_TIMESTAMP WHERE agent_name = 'risk_manager'",
+                (json.dumps(saved_risk_rules, sort_keys=True),),
+            )
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('news_reaction_v6_reward_risk_migration', 'complete')"
+        )
     conn.commit()
     profile_access.migrate(conn,os.getenv('FINBOT_BROKER_PROVIDER','etoro'))
     conn.close()
@@ -1554,6 +1583,12 @@ def update_agent_rules(agent_name: str, new_rules: Dict[str, Any]) -> Dict[str, 
         raise ValueError("Archived analysis retention must be at least the active analysis retention.")
     if agent_name == 'strategist':
         for key, low, high in [('volume_min_rvol', 1, 10), ('volume_max_vwap_distance_atr', .05, 2), ('volume_confidence_relaxation', 0, .05)]:
+            value = merged.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+                raise ValueError(f'{key} must be numeric between {low} and {high}.')
+        for key, low, high in [('direction_evidence_min_score', .5, 10),
+                               ('direction_evidence_min_margin', 0, 10),
+                               ('direction_evidence_countertrend_min_score', .5, 10)]:
             value = merged.get(key)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
                 raise ValueError(f'{key} must be numeric between {low} and {high}.')
@@ -2825,8 +2860,8 @@ def save_trade(
 ) -> int:
     conn = get_connection()
     cursor = conn.execute(
-        "INSERT INTO trades (symbol, side, leverage, exit_target, status, notes, allocated_capital, entry_price, current_price, quantity, company_name, stop_loss_price, take_profit_price, signal_timestamp, signal_provider, quote_provider, quote_timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (symbol, side, leverage, exit_target, status, notes, allocated_capital, entry_price, current_price, quantity, company_name, stop_loss_price, take_profit_price, signal_timestamp, signal_provider, quote_provider, quote_timestamp),
+        "INSERT INTO trades (symbol, side, leverage, exit_target, status, notes, allocated_capital, entry_price, current_price, quantity, company_name, stop_loss_price, take_profit_price, signal_timestamp, signal_provider, quote_provider, quote_timestamp, application_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (symbol, side, leverage, exit_target, status, notes, allocated_capital, entry_price, current_price, quantity, company_name, stop_loss_price, take_profit_price, signal_timestamp, signal_provider, quote_provider, quote_timestamp, APP_VERSION),
     )
     conn.commit()
     trade_id = int(cursor.lastrowid)
@@ -2981,7 +3016,7 @@ class ResearcherAgent:
         await asyncio.sleep(0.2)
         payload = self._next_payload_for_sector("Technology")
         allowed = bool(rules.get("enabled", True)) and "Technology" in rules.get("allowed_sectors", ["Technology", "Energy"])
-        decision = "accepted" if allowed and payload["signal"] != "neutral" and payload["confidence"] >= float(rules.get("min_confidence", 0.6)) else "rejected"
+        decision = "accepted" if allowed else "rejected"
         save_signal(
             sector="Technology",
             signal=payload["signal"],
@@ -3005,7 +3040,7 @@ class ResearcherAgent:
         await asyncio.sleep(0.2)
         payload = self._next_payload_for_sector("Energy")
         allowed = bool(rules.get("enabled", True)) and "Energy" in rules.get("allowed_sectors", ["Technology", "Energy"])
-        decision = "accepted" if allowed and payload["signal"] != "neutral" and payload["confidence"] >= float(rules.get("min_confidence", 0.6)) else "rejected"
+        decision = "accepted" if allowed else "rejected"
         save_signal(
             sector="Energy",
             signal=payload["signal"],
@@ -3094,17 +3129,47 @@ class StrategistAgent:
         energy_data = market_data.get("energy_data", {})
 
         signal = tech_data.get("signal")
-        position = "LONG" if signal == "bullish" else "SHORT" if signal == "bearish" else "HOLD"
-        daily_trend = tech_data.get("daily_trend_context") or {}
-        trend_state = str(daily_trend.get("trend_state") or "unknown").lower()
-        sentiment_value = tech_data.get("company_news_sentiment", signal)
-        if isinstance(sentiment_value, str):
-            news_sentiments = {sentiment_value.lower()}
-        else:
-            news_sentiments = {str(value).lower() for value in (sentiment_value or [])}
-        position = select_entry_side(tech_data, rules, get_agent_rules().get('risk_manager'))
+        researcher_bias = "LONG" if signal == "bullish" else "SHORT" if signal == "bearish" else "HOLD"
         quote = tech_data.get('market_quote') or {}
-        tech_data = {**tech_data, 'price': quote.get('ask' if position == 'LONG' else 'bid') or tech_data.get('price')}
+        risk_rules = get_agent_rules().get('risk_manager')
+        direction_proposal = propose_entry_direction(tech_data, rules, risk_rules)
+        analytics_proposal = direction_proposal.get('side', researcher_bias)
+
+        def candidate_for_side(side):
+            price = quote.get('ask' if side == 'LONG' else 'bid') if side in {'LONG', 'SHORT'} else None
+            return {**tech_data, 'strategist_direction_evidence': direction_proposal,
+                    **({'price': price} if price else {})}
+
+        # Research records the catalyst bias. Strategist direction comes from
+        # measured post-news/session price evidence, including when Research is neutral.
+        primary_candidate = candidate_for_side(analytics_proposal)
+        primary_gate = evaluate_strategist_gate(
+            primary_candidate, analytics_proposal, market_data.get("recent_news", []),
+            rules, risk_rules=risk_rules,
+        )
+        position = analytics_proposal
+        tech_data = primary_candidate
+        decision_gate = primary_gate
+        alternate_gate = None
+        direction_resolution = {
+            'researcher_bias': researcher_bias,
+            'analytics_proposal': analytics_proposal,
+            'selected_direction': position,
+            'selected_by': 'strategist',
+            'proposal_source': direction_proposal.get('source'),
+            'proposal_reason': direction_proposal.get('reason'),
+            'proposal_evidence': direction_proposal.get('evidence', {}),
+            'reason': (
+                'Market reaction selected the direction and passed the Strategist gate: '
+                + str(direction_proposal.get('reason')) if primary_gate.get('accepted') else
+                'No trade direction passed from observed market reaction: ' + str(direction_proposal.get('reason'))
+            ),
+            'researcher_bias_gate': None,
+            'market_direction_gate': {'accepted': bool(primary_gate.get('accepted')),
+                                      'rejection_reasons': primary_gate.get('rejection_reasons', [])},
+            'alternate_gate': None,
+        }
+        decision_gate['direction_resolution'] = direction_resolution
         default_leverage_value = float(rules.get("default_leverage", 2))
         max_leverage_value = float(rules.get("max_leverage", 3))
         if (
@@ -3125,8 +3190,10 @@ class StrategistAgent:
             else 1.0
         )
         recent_news = market_data.get("recent_news", [])
-        decision_gate = evaluate_strategist_gate(tech_data, position, recent_news, rules, risk_rules=get_agent_rules().get('risk_manager'))
         trend_note = decision_gate.get("decision_message", "")
+        direction_note = (f" Direction resolution: Researcher bias {researcher_bias}; proposal {analytics_proposal} "
+                          f"from {direction_proposal.get('source')}; selected {position}. "
+                          f"{direction_resolution['reason']}")
         decision = "accepted" if decision_gate["accepted"] and leverage > 0 else "rejected"
         if leverage <= 0:
             decision_gate["rejection_reasons"].append("Proposed leverage is not positive.")
@@ -3162,7 +3229,7 @@ class StrategistAgent:
                 f"Strategist approved {position} at {float(tech_data.get('confidence', 0.0)):.0%} confidence."
                 if decision == "accepted"
                 else f"Strategist rejected {position}: {' '.join(decision_gate['rejection_reasons'])}"
-            ) + decision_note(decision_gate.get("volume_confirmation")) + trend_note,
+            ) + direction_note + decision_note(decision_gate.get("volume_confirmation")) + trend_note,
             decision,
             payload,
         )
@@ -3260,6 +3327,8 @@ class RiskManagerAgent:
 
         recent_check = recent_entry_requirements(candidate, strategy.get("position"), all_rules.get("strategist", DEFAULT_AGENT_RULES["strategist"]))
         daily_trend = candidate.get("daily_trend_context") or {}
+        structure_assessment = strategy.get("decision_gate", {}).get("structure_entry_room") or {}
+        breakout_assessment = None
         market_session = candidate.get("market_session_context") or {}
         trend_state = str(daily_trend.get("trend_state") or "unknown").lower()
         if not daily_trend.get("available") or trend_state not in {"bullish", "bearish", "mixed"}:
@@ -3267,16 +3336,10 @@ class RiskManagerAgent:
             risk_budget_multiplier = 0.5
         elif strategy.get("position") == "LONG" and trend_state == "bearish":
             trend_alignment = "opposes_news_direction"
-            required_confidence = float(strategy_rules.get("countertrend_long_min_confidence", 0.85))
             risk_budget_multiplier = 0.5
-            if not recent_check["active"] and float(candidate.get("confidence") or 0.0) < required_confidence:
-                reasons.append(f"Risk Manager rejects the bullish countertrend setup below {required_confidence:.0%} research confidence.")
         elif strategy.get("position") == "SHORT" and trend_state == "bullish":
             trend_alignment = "opposes_news_direction"
-            required_confidence = float(strategy_rules.get("countertrend_short_min_confidence", 0.85))
             risk_budget_multiplier = 0.5
-            if not recent_check["active"] and float(candidate.get("confidence") or 0.0) < required_confidence:
-                reasons.append(f"Risk Manager rejects the bearish countertrend setup below {required_confidence:.0%} research confidence.")
         elif trend_state == "mixed":
             trend_alignment = "mixed_or_not_directional"
             risk_budget_multiplier = 0.5
@@ -3287,7 +3350,6 @@ class RiskManagerAgent:
         if recent_check['active']:
             volume_confirmation['thresholds'] = ({'min_confidence': volume_confirmation['thresholds']['min_confidence']}
                 if not recent_check['countertrend'] and 'min_confidence' in volume_confirmation['thresholds'] else {})
-            reasons.extend(recent_check['reasons'])
             if recent_check['countertrend']:
                 risk_budget_multiplier = min(risk_budget_multiplier, .5)
         beta = (candidate.get('fundamentals') or {}).get('beta')
@@ -3332,6 +3394,8 @@ class RiskManagerAgent:
         approved_leverage = strategy.get("leverage", min(
             int(all_rules.get("strategist", {}).get("default_leverage", 2)),
             int(all_rules.get("strategist", {}).get("max_leverage", 3))))
+        selected_leverage = int(approved_leverage) if str(approved_leverage).replace(".", "", 1).isdigit() else 1
+        leverage_trials = []
         sizing_inputs_available = bool(
             entry and valid_atr and account.get("available") and equity is not None and float(equity) > 0
         )
@@ -3339,19 +3403,52 @@ class RiskManagerAgent:
             if not float(approved_leverage).is_integer():
                 raise ValueError("Leverage must be a whole number.")
             if sizing_inputs_available:
-                sized = size_order(
-                    side=side, entry=entry, atr=atr14, equity=equity,
-                    cash=account.get("cash_available") or 0, leverage=int(approved_leverage),
-                    positions=positions, risk_rules=rules, sector=(candidate.get("fundamentals") or {}).get("sector"),
-                    execution_rules={**execution_rules, "observed_spread": max(0, float(quote.get("ask") or 0)-float(quote.get("bid") or 0))},
-                    multiplier=risk_budget_multiplier,
-                    setup=strategy.get("decision_gate", {}).get("entry_setup") or strategy.get("decision_gate", {}).get("conditional_mean_reversion"),
-                    structure=daily_trend.get("price_structure") if rules.get("structure_targets_enabled", True) else None,
-                )
-                reasons.extend(sized.pop("rejection_reasons", []))
-                execution_reasons.extend(sized.pop("execution_reasons"))
+                requested_leverage = int(approved_leverage)
+                if requested_leverage < 1:
+                    raise ValueError("Strategist leverage must be at least 1x.")
+                setup = strategy.get("decision_gate", {}).get("entry_setup") or strategy.get("decision_gate", {}).get("conditional_mean_reversion")
+                if (strategy.get("decision_gate", {}).get("strategy_framework") == "NEWS_BREAKOUT_CONTINUATION"
+                        or (setup or {}).get("framework") == "NEWS_BREAKOUT_CONTINUATION"):
+                    breakout_assessment = continuation_setup(
+                        candidate, side, all_rules.get("strategist", DEFAULT_AGENT_RULES["strategist"]), rules,
+                    )
+                    setup = breakout_assessment
+                    if not breakout_assessment.get("approved"):
+                        reasons.extend(breakout_assessment.get("reasons") or ["Breakout confirmation failed Risk Manager assessment."])
+                first_attempt_reasons = []
+                first_attempt_execution_reasons = []
+                selected_attempt_passed = False
+                for leverage_try in range(requested_leverage, 0, -1):
+                    attempt = size_order(
+                        side=side, entry=entry, atr=atr14, equity=equity,
+                        cash=account.get("cash_available") or 0, leverage=leverage_try,
+                        positions=positions, risk_rules=rules, sector=(candidate.get("fundamentals") or {}).get("sector"),
+                        execution_rules={**execution_rules, "observed_spread": max(0, float(quote.get("ask") or 0)-float(quote.get("bid") or 0))},
+                        multiplier=risk_budget_multiplier, setup=setup,
+                        structure=daily_trend.get("price_structure") if rules.get("structure_targets_enabled", True) else None,
+                        structure_assessment=structure_assessment,
+                    )
+                    attempt_reasons = list(attempt.pop("rejection_reasons", []))
+                    attempt_execution_reasons = list(attempt.pop("execution_reasons", []))
+                    passed = not attempt_reasons and not attempt_execution_reasons and bool(attempt.get("proposed_units"))
+                    leverage_trials.append({"leverage": leverage_try, "passed": passed,
+                                            "proposed_units": attempt.get("proposed_units"),
+                                            "reasons": attempt_reasons,
+                                            "execution_reasons": attempt_execution_reasons})
+                    if passed:
+                        sized, selected_leverage = attempt, leverage_try
+                        selected_attempt_passed = True
+                        break
+                    if leverage_try == requested_leverage:
+                        sized = attempt
+                        first_attempt_reasons = attempt_reasons
+                        first_attempt_execution_reasons = attempt_execution_reasons
+                if not selected_attempt_passed:
+                    reasons.extend(first_attempt_reasons)
+                    execution_reasons.extend(first_attempt_execution_reasons)
                 forecast = (candidate.get("ai_analysis") or {}).get("forecast_horizon_hours")
-                sized.update(position_timing.timing_fields(sized["holding_hours"],forecast))
+                if sized:
+                    sized.update(position_timing.timing_fields(sized["holding_hours"], forecast))
         except (ValueError, TypeError, KeyError) as error:
             execution_reasons.append(f"An executable price, ATR, equity and valid order configuration are required: {error}")
         result = {
@@ -3360,12 +3457,15 @@ class RiskManagerAgent:
             "execution_ready": not reasons and not execution_reasons and bool(sized.get("proposed_units")),
             "verified_equity": equity, "open_position_count": len(positions), "max_open_positions": max_positions,
             "atr14": atr14, "daily_trend_context": daily_trend, "daily_trend_alignment": trend_alignment,
+            "structure_assessment": structure_assessment,
+            "breakout_assessment": breakout_assessment,
             "market_session_context": market_session,
             "strategy_notes": strategy.get("notes"), "strategy_framework": strategy.get("decision_gate", {}).get("strategy_framework"),
             "recent_trend_decision": recent_check, "volume_confirmation": volume_confirmation, "risk_budget_multiplier": risk_budget_multiplier,
             "opportunity_speed": {"beta": beta, "atr_pct": daily_trend.get("atr_pct"), "beta_risk_multiplier": beta_risk_multiplier,
                                   "role": "ranking and downside sizing only; never directional permission"},
-            "leverage": int(approved_leverage) if str(approved_leverage).replace(".", "", 1).isdigit() else None,
+            "leverage": selected_leverage,
+            "leverage_trials": leverage_trials,
             "broker_order_submitted": False,
             "broker_instrument": instrument,
             "broker_quote": quote,
@@ -3374,7 +3474,9 @@ class RiskManagerAgent:
                                     for key in ('baseline_accepted', 'relaxation_used')})
         speed_note = (f" Opportunity speed: beta {float(beta):.2f}, ATR {float(daily_trend.get('atr_pct')):.2f}% of price; volatility sizing multiplier {beta_risk_multiplier:.2f}."
                       if beta is not None and daily_trend.get('atr_pct') is not None else "")
-        result['decision_message'] = ("; ".join(reasons) if reasons else "Portfolio, position, quote, and ATR risk checks passed; no order was submitted.") + decision_note(volume_confirmation) + recent_trend_note(daily_trend.get("recent_trend"), applied=recent_check["active"]) + recent_check.get("confirmation_message", "") + speed_note
+        leverage_note = (f" Risk Manager tested {len(leverage_trials)} leverage level(s), selected {selected_leverage}x, and retained the structural stop."
+                         if leverage_trials else "")
+        result['decision_message'] = ("; ".join(reasons) if reasons else "Portfolio, position, quote, and ATR risk checks passed; no order was submitted.") + leverage_note + decision_note(volume_confirmation) + recent_trend_note(daily_trend.get("recent_trend"), applied=recent_check["active"]) + recent_check.get("confirmation_message", "") + speed_note
         record_agent_event(
             "risk_manager", "completed", "news_candidate_portfolio_risk",
             result['decision_message'],
@@ -3401,20 +3503,15 @@ class RiskManagerAgent:
             action = "HOLD"
             details = "Within risk limits. Continue monitoring."
             decision = "accepted"
-        trend_opposes = (
-            trend_review
-            and trend_review.get("status") == "complete"
+        # Risk does not replace the Strategist's market-reaction direction.
+        # Trend review is retained as context; exposure sizing and hard loss
+        # limits below remain the risk decision.
+        trend_opposes = bool(
+            trend_review and trend_review.get("status") == "complete"
             and trend_review.get("opposes_proposed_position")
-            and float(trend_review.get("confidence", 0.0)) >= float(rules.get("trend_opposition_min_confidence", 0.8))
         )
         if trend_opposes:
-            if decision == "accepted":
-                action = "BLOCK_TRADE"
-            decision = "rejected"
-            details = (
-                f"{details} OpenAI trend review opposes the proposed {strategy_signal.get('position')} "
-                f"position with {float(trend_review['confidence']):.0%} confidence."
-            )
+            details = f"{details} Trend review conflicts with the selected direction; recorded for analysis and sizing context."
         details = f"{details} Received {len(news_context)} research headlines."
 
         save_risk_event(pnl=pnl, volatility=volatility, action=action, details=details)
@@ -3626,14 +3723,16 @@ class ExecutionAgent:
             "per-cycle order limit reached",
             )
         )
-        if not automation_enabled and strategy.get("decision_gate", {}).get("accepted") and risk.get("decision") == "accepted":
+        if not strategy.get("decision_gate", {}).get("accepted") or risk.get("decision") != "accepted":
+            status = "rejected"
+        elif not automation_enabled:
             status = "automation_disabled"
         elif execution_ready:
             status = "ready"
         elif capacity_deferred:
             status = "deferred_capacity"
         else:
-            status = "waiting_for_execution_data" if strategy.get("decision_gate", {}).get("accepted") else "rejected"
+            status = "waiting_for_execution_data"
         result = {
             "agent": "Execution",
             "decision": (
@@ -3642,6 +3741,7 @@ class ExecutionAgent:
                 else "accepted" if execution_ready else "rejected"
             ),
             "status": status,
+            "phase": "preflight",
             "reasons": reasons,
             "analysis_completed": True,
             "symbol": candidate.get("ticker"),
@@ -3650,10 +3750,11 @@ class ExecutionAgent:
             "strategy_framework": strategy.get("decision_gate", {}).get("strategy_framework"),
             "market_session_context": candidate.get("market_session_context", {}),
             "broker_order_submitted": False,
+            "submission_state": "not_submitted",
             "evaluation_status_informational_only": evaluation.get("status", "not_run"),
         }
         record_agent_event(
-            "execution", "completed", "news_candidate_execution_review",
+            "execution", "completed", "news_candidate_execution_preflight",
             "; ".join(reasons), result["decision"], result,
         )
         return result
@@ -3838,9 +3939,8 @@ def evaluate_strategist_gate(
             rejection_reasons.append(f"Entry deferred during the first {int(rules.get('avoid_opening_minutes',15))} regular-session minutes; opening structure is incomplete.")
         if remaining is not None and float(remaining) < float(rules.get("minimum_session_remaining_minutes", 30)):
             rejection_reasons.append(f"Entry deferred with only {float(remaining):.0f} session minutes remaining; insufficient time for the intraday thesis.")
-    # Fresh, completed intraday evidence can veto an entry when the tape is
-    # strongly moving the other way. It cannot reverse the order direction:
-    # conflicting daily/news and intraday evidence is a defer/reject decision.
+    # This gate judges one proposed side. The Strategist caller can assess an
+    # evidence-led alternate separately while retaining the Researcher bias.
     if volume_confirmation.get('intraday_confirmation_applied'):
         expected_opposition = 'bearish' if proposed_position == 'LONG' else 'bullish'
         opposition_votes = [
@@ -3868,15 +3968,13 @@ def evaluate_strategist_gate(
     short_term_alignment = ("unavailable" if short_term_state not in {"bullish", "bearish", "mixed"}
                             else "confirms" if short_term_state == expected_short_term
                             else "mixed" if short_term_state == "mixed" else "opposes")
-    from price_structure import entry_structure_room
+    from price_structure import entry_structure_room, structure_target
     structure_room = {"available": False, "qualified": True, "reason": "Structure-room gate disabled."}
     entry_quote = quote.get("ask" if proposed_position == "LONG" else "bid") or candidate.get("price")
     if rules.get("structure_entry_room_enabled", True) and entry_quote and daily_trend.get("atr14"):
         structure_room = entry_structure_room(
             proposed_position, entry_quote, daily_trend["atr14"], daily_trend.get("price_structure"),
             rules.get("structure_min_room_atr", .75))
-        if structure_room.get("available") and not structure_room.get("qualified"):
-            rejection_reasons.append(structure_room["reason"])
     if fundamentals.get('instrument_family')=='sp500':
         if (candidate.get('ai_analysis') or {}).get('company_relevance')!='direct':
             rejection_reasons.append('S&P 500 entries require direct index-wide market evidence, not ticker association or fund-issuer news.')
@@ -3887,64 +3985,47 @@ def evaluate_strategist_gate(
     sma50 = daily_trend.get("sma50")
     atr14 = daily_trend.get("atr14")
     mixed_allowed = trend_state == 'mixed' and rules.get('allow_mixed_trend_reversals', True)
-    opposed_reversal = confidence >= float(baseline_rules.get('countertrend_long_min_confidence' if proposed_position == 'LONG' else 'countertrend_short_min_confidence', .85))
-    conditional_setup = (
-        (proposed_position == "LONG" and (trend_state == 'bullish' or mixed_allowed or (trend_state == 'bearish' and opposed_reversal)) and "bearish" in company_news_sentiments)
-        or (proposed_position == "SHORT" and (trend_state == 'bearish' or mixed_allowed or (trend_state == 'bullish' and opposed_reversal)) and "bullish" in company_news_sentiments)
+    conditional_setup = bool(recent_check['active'] and recent_check['countertrend'])
+    setup_info = (
+        recent_check.get('setup') if recent_check['active'] and conditional_setup
+        else {}
     )
-    if recent_check['active']:
-        conditional_setup = recent_check['countertrend']
-    setup_info = mean_reversion_setup(candidate, proposed_position, rules) if conditional_setup else {}
     conditional_approved = bool(conditional_setup and setup_info.get("approved"))
-    if rules.get("short_term_trend_enabled", True) and short_term_alignment == "opposes" and not conditional_approved:
-        rejection_reasons.append(
-            f"Entry deferred: SMA5/SMA14 near-term direction is {short_term_state} and opposes the proposed {proposed_position}; no measured reversal is confirmed."
-        )
-    breakout_info = continuation_setup(candidate, proposed_position, rules, risk_rules) if not conditional_setup else {}
+    # SMA5/SMA14 remain recorded context. A fresh, measured post-news market
+    # reaction may oppose that context; Risk sizes the disagreement instead.
+    breakout_info = {}
+    if not conditional_setup:
+        breakout_info = {'approved': False, 'framework': 'NEWS_BREAKOUT_CONTINUATION',
+                         'side': proposed_position, 'confirmation_owner': 'risk_manager',
+                         'boundary_evidence': {}}
+        try:
+            sign = 1 if proposed_position == 'LONG' else -1
+            entry = float(entry_quote or candidate.get('price'))
+            atr_value = float(daily_trend.get('atr14'))
+            _, boundary = structure_target(
+                proposed_position, entry, entry+sign*3*atr_value, atr_value,
+                daily_trend.get('price_structure'), mode='range_boundary',
+                range_months=(risk_rules or {}).get('structure_range_months', 1),
+                range_weeks=(risk_rules or {}).get('structure_range_weeks', 4),
+            )
+            breakout_info['boundary_evidence'] = {
+                key: value for key, value in boundary.items()
+                if key not in {'structure', 'crossed_obstacles'}
+            }
+        except (TypeError, ValueError, OverflowError):
+            breakout_info['boundary_evidence'] = {'available': False, 'reason': 'Boundary inputs unavailable.'}
     conditional_failed_variance = bool(conditional_setup and not conditional_approved)
     variance_available = bool(setup_info.get("atr14"))
     variance_distance = setup_info.get("distance")
     conditional_atr_multiple = float(rules.get("conditional_mean_reversion_min_atr_multiple", 1.25))
 
+    # Research confidence describes catalyst interpretation quality. It is
+    # retained for comparison and audit, not used as directional confidence.
+    required_confidence = 0.0
     if recent_check['active']:
-        required_confidence = recent_check['required_confidence']
         rejection_reasons.extend(recent_check['reasons'])
-    elif conditional_approved:
-        # A sufficiently extended price in the prevailing daily trend qualifies
-        # this news/trend conflict for the explicit conditional mean-reversion track.
-        required_confidence = float(rules.get("conditional_mean_reversion_min_confidence", 0.7))
     elif conditional_failed_variance:
-        rejection_reasons.extend(setup_info.get("reasons") or ["The post-news reversal is not confirmed."])
-        required_confidence = base_threshold
-    elif countertrend:
-        if proposed_position == "SHORT":
-            required_confidence = float(rules.get("countertrend_short_min_confidence", 0.85))
-            require_directional_headline = bool(rules.get("require_company_specific_news_for_countertrend_short", True))
-        else:
-            required_confidence = float(rules.get("countertrend_long_min_confidence", 0.85))
-            require_directional_headline = bool(rules.get("require_company_specific_news_for_countertrend_long", True))
-        if confidence < required_confidence:
-            rejection_reasons.append(
-                f"Fundamentals or company news conflict with the {proposed_position.lower()} thesis; "
-                f"countertrend confidence must be at least {required_confidence:.0%}."
-            )
-        if require_directional_headline and not company_news_supports_position:
-            rejection_reasons.append(
-                f"No company-specific headline supports the countertrend {proposed_position.lower()} thesis."
-            )
-    elif fundamental_confirmation and bool(rules.get("require_company_specific_news_for_fundamental_confirmation", True)):
-        required_confidence = float(rules.get("fundamental_confirmation_min_confidence", 0.6))
-        if confidence < required_confidence:
-            rejection_reasons.append(
-                f"Fundamental and headline evidence confirm the {proposed_position.lower()} thesis, "
-                f"but confidence is below the {required_confidence:.0%} confirmation minimum."
-            )
-    else:
-        required_confidence = float(rules.get("min_confidence", .7))
-        if confidence < required_confidence:
-            rejection_reasons.append(
-                f"Confidence {confidence:.0%} is below the {required_confidence:.0%} minimum."
-            )
+        rejection_reasons.extend(setup_info.get("reasons") or ["Measured post-news reversal is not confirmed."])
 
     trend_alignment = "unavailable"
     if not daily_trend.get("available") or trend_state not in {"bullish", "bearish", "mixed"}:
@@ -3953,18 +4034,8 @@ def evaluate_strategist_gate(
         trend_alignment = "unavailable"
     elif proposed_position == "LONG" and trend_state == "bearish":
         trend_alignment = "opposes_news_direction"
-        required_trend_confidence = float(rules.get("countertrend_long_min_confidence", 0.85))
-        if not recent_check["active"] and not conditional_approved and confidence < required_trend_confidence:
-            rejection_reasons.append(
-                f"Bullish news conflicts with the bearish daily SMA trend; countertrend confidence must be at least {required_trend_confidence:.0%}."
-            )
     elif proposed_position == "SHORT" and trend_state == "bullish":
         trend_alignment = "opposes_news_direction"
-        required_trend_confidence = float(rules.get("countertrend_short_min_confidence", 0.85))
-        if not recent_check["active"] and not conditional_approved and confidence < required_trend_confidence:
-            rejection_reasons.append(
-                f"Bearish news conflicts with the bullish daily SMA trend; countertrend confidence must be at least {required_trend_confidence:.0%}."
-            )
     elif proposed_position == "LONG" and trend_state == "bullish":
         trend_alignment = "confirms_news_direction"
     elif proposed_position == "SHORT" and trend_state == "bearish":
@@ -3973,23 +4044,29 @@ def evaluate_strategist_gate(
         trend_alignment = "mixed_or_not_directional"
 
     if recent_check['active']:
-        trend_alignment = 'opposes_recent_price_trend' if recent_check['countertrend'] else 'confirms_recent_price_trend'
+        trend_alignment = (
+            'not_applicable_no_direction' if proposed_position not in {'LONG', 'SHORT'} else
+            'opposes_recent_price_trend' if recent_check['countertrend'] else
+            'confirms_recent_price_trend'
+        )
     entry_floor = entry_ceiling = None
-    framework = 'NEWS_BREAKOUT_CONTINUATION' if breakout_info.get('approved') else None
-    notes = 'STRATEGY: NEWS_BREAKOUT_CONTINUATION; confirmed range breakout with two-bar follow-through.' if framework else None
-    if recent_check['active'] and not recent_check['countertrend'] and not breakout_info.get('approved'):
+    breakout_crossed = bool((breakout_info.get('boundary_evidence') or {}).get('entry_blocked'))
+    framework = 'NEWS_BREAKOUT_CONTINUATION' if breakout_crossed else None
+    notes = ('STRATEGY: NEWS_BREAKOUT_CONTINUATION; measured boundary and follow-through evidence passed to Risk Manager.'
+             if framework else None)
+    if (proposed_position in {'LONG', 'SHORT'} and recent_check['active'] and not recent_check['countertrend']
+            and not breakout_info.get('approved') and not breakout_crossed):
         framework = 'RECENT_TREND_CONTINUATION'
         breakout_info = {'approved': not recent_check['reasons'], 'framework': framework, 'side': proposed_position}
         notes = 'STRATEGY: RECENT_TREND_CONTINUATION; direction from recent completed price history; fundamentals are context.'
     if conditional_approved:
-        framework = "CONDITIONAL_MEAN_REVERSION"
-        entry_floor = setup_info["entry_zone_floor"]
-        entry_ceiling = setup_info["entry_zone_ceiling"]
-        atr14 = setup_info["atr14"]
-        notes = (
-            f"STRATEGY: {framework}; ENTRY_ZONE: {entry_floor:.4f} to {entry_ceiling:.4f}; "
-            f"SOURCE_ATR: {atr14:g}."
-        )
+        framework = setup_info.get('framework', 'CONDITIONAL_MEAN_REVERSION')
+        entry_floor = setup_info.get("entry_zone_floor")
+        entry_ceiling = setup_info.get("entry_zone_ceiling")
+        atr14 = setup_info.get("atr14")
+        notes = (f"STRATEGY: {framework}; confirmed post-news price reversal."
+                 if entry_floor is None else
+                 f"STRATEGY: {framework}; ENTRY_ZONE: {entry_floor:.4f} to {entry_ceiling:.4f}; SOURCE_ATR: {atr14:g}.")
 
     baseline_accepted = None
     if volume_confirmation['qualified']:
@@ -4019,7 +4096,7 @@ def evaluate_strategist_gate(
         "company_news_supports_position": company_news_supports_position,
         "company_news_opposes_position": company_news_opposes_position,
         "fundamental_confirmation": fundamental_confirmation,
-        "fundamental_evidence_role": "context_only" if recent_check["active"] else "legacy_confidence_gates",
+        "fundamental_evidence_role": "context_only",
         "recent_trend_decision": recent_check,
         "decision_message": recent_trend_note(daily_trend.get("recent_trend"), applied=recent_check["active"])
             + recent_check.get("confirmation_message", "")
@@ -4054,50 +4131,55 @@ def evaluate_strategist_gate(
     }
 
 
-def calculate_candidate_success_score(
+def calculate_market_evidence_priority(
     candidate: Dict[str, Any],
     strategy: Dict[str, Any],
     risk: Dict[str, Any],
 ) -> Dict[str, Any]:
-    confidence = min(1.0, max(0.0, float(candidate.get("confidence", 0.0))))
-    gate = strategy.get("decision_gate", {})
     position = strategy.get("position")
-    trend_review = risk.get("trend_review") or {}
-    trend_direction = trend_review.get("overall_direction")
-    trend_agrees = (
-        trend_review.get("status") == "complete"
-        and trend_review.get("confidence", 0.0) >= 0.6
-        and ((position == "LONG" and trend_direction == "bullish")
-             or (position == "SHORT" and trend_direction == "bearish"))
-    )
-    confirmations = {
-        "fundamental_alignment": gate.get("fundamental_alignment") == "aligned",
-        "company_headline": bool(gate.get("company_news_supports_position")),
-        "multi_horizon_trend": bool(trend_agrees),
-    }
-    fundamentals = candidate.get("fundamentals") or {}
-    daily = candidate.get("daily_trend_context") or {}
-    beta = fundamentals.get("beta")
-    atr_pct = daily.get("atr_pct")
-    speed_available = isinstance(beta, (int, float)) or isinstance(atr_pct, (int, float))
-    # Speed affects ordering, never direction. Cap it so a volatile name cannot
-    # outrank materially better research and confirmations by volatility alone.
-    speed_score = 0.0
-    if speed_available:
-        beta_component = min(1.0, max(0.0, float(beta or 0) / 2.0))
-        atr_component = min(1.0, max(0.0, float(atr_pct or 0) / 5.0))
-        speed_score = .5 * beta_component + .5 * atr_component
-    score = 0.65 * confidence + sum(confirmations.values()) * 0.10 + 0.05 * speed_score
+    sign = 1 if position == "LONG" else -1 if position == "SHORT" else 0
+    reaction = candidate.get("news_reaction") or {}
+    atr = (candidate.get("daily_trend_context") or {}).get("atr14")
+    reaction_score = 0.0
+    displacement_atr = None
+    follow_through = False
+    try:
+        if sign and reaction.get("available") and float(atr) > 0:
+            displacement = sign * (float(reaction["last"]) - float(reaction["anchor"]))
+            continuation = sign * (float(reaction["last"]) - float(reaction["previous"])) > 0
+            displacement_atr = max(0.0, displacement / float(atr))
+            follow_through = continuation
+            reaction_score = .7 * min(1.0, displacement_atr) + .3 * float(continuation)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    intraday = candidate.get("volume_context") or {}
+    intraday_score = 0.0
+    if sign and intraday.get("available"):
+        side = "bullish" if sign > 0 else "bearish"
+        directions = []
+        if intraday.get("intraday_structure_state") in {"bullish", "bearish"}:
+            directions.append(intraday["intraday_structure_state"])
+        if intraday.get("vwap_slope") in {"rising", "falling"}:
+            directions.append("bullish" if intraday["vwap_slope"] == "rising" else "bearish")
+        try:
+            if intraday.get("ema9") is not None and intraday.get("ema20") is not None:
+                directions.append("bullish" if float(intraday["ema9"]) > float(intraday["ema20"]) else "bearish")
+            if intraday.get("last") is not None and intraday.get("vwap") is not None:
+                directions.append("bullish" if float(intraday["last"]) > float(intraday["vwap"]) else "bearish")
+        except (TypeError, ValueError, OverflowError):
+            directions = []
+        if directions:
+            intraday_score = directions.count(side) / len(directions)
+    score = max(reaction_score, intraday_score)
     return {
         "score": round(min(1.0, score), 4),
         "components": {
-            "research_confidence": round(confidence, 4),
-            **confirmations,
-            "opportunity_speed": round(speed_score, 4) if speed_available else None,
-            "beta": beta,
-            "atr_pct": atr_pct,
+            "post_news_displacement_atr": round(displacement_atr, 4) if displacement_atr is not None else None,
+            "post_news_follow_through": follow_through if displacement_atr is not None else None,
+            "post_news_reaction_strength": round(reaction_score, 4) if displacement_atr is not None else None,
+            "intraday_direction_agreement": round(intraday_score, 4) if intraday_score else None,
         },
-        "method": "65% research confidence + 10% each for direction-aligned fundamentals, a supporting company headline, and a supporting multi-horizon trend + 5% opportunity speed from beta and ATR%; volatility never selects direction; ranking heuristic, not calibrated probability.",
+        "method": "Candidate ordering heuristic based on selected-side post-news displacement/follow-through and fresh intraday agreement; not a success probability. Researcher confidence, fundamentals, and trend do not rank trade directions.",
     }
 
 
@@ -4698,18 +4780,16 @@ async def run_etoro_news_research_cycle(settings: Optional[IntegrationSettings] 
         atr_timestamp = bars.index[-1].isoformat() if bars is not None and not bars.empty else None
         if not daily_trend_context.get("available"):
             daily_trend_context = {**daily_trend_context, "trend_state": "unknown"}
+        # Preserve the news-derived bias here. The Strategist evaluates both it
+        # and any evidence-led alternate direction before Risk sees a side.
         provisional_side = "LONG" if signal == "bullish" else "SHORT"
-        provisional_side = select_entry_side({'signal': signal, 'confidence': confidence,
-            'ai_analysis': ai_result, 'daily_trend_context': daily_trend_context,
-            'news_reaction': reaction, 'market_quote': quote, 'price': quote_price},
-            get_agent_rules()['strategist'], get_agent_rules()['risk_manager'])
         quote_price = quote.get("ask" if provisional_side == "LONG" else "bid")
         research_candidate = {
             "ticker": ticker,
             "company_name": company_name,
             "sector": fundamentals.get("sector") or "Unknown",
             "signal": signal,
-            "company_news_sentiment": signal,
+            "research_bias": signal,
             "news_reaction": reaction,
             "volume_context": volume_context,
             "confidence": confidence,
@@ -4725,7 +4805,7 @@ async def run_etoro_news_research_cycle(settings: Optional[IntegrationSettings] 
         }
         research_decision = (
             "unavailable" if ai_result.get("status") != "available"
-            else "rejected" if signal == "neutral" or ai_result.get("company_relevance") == "irrelevant" or confidence < float(get_agent_rules()["researcher"].get("min_confidence", .6))
+            else "rejected" if ai_result.get("company_relevance") == "irrelevant"
             else "accepted"
         )
         researcher_result = {
@@ -4802,8 +4882,19 @@ async def run_etoro_news_research_cycle(settings: Optional[IntegrationSettings] 
                 execution_result = {"agent": "Execution", "decision": "skipped", "status": "skipped",
                                     "reasons": ["Skipped because Strategist rejected this candidate."]}
             else:
+                selected_candidate = {
+                    **research_candidate,
+                    "strategist_direction_evidence": {
+                        "side": strategy_payload.get("position"),
+                        "evidence": ((strategy_payload.get("decision_gate") or {})
+                                     .get("direction_resolution") or {}).get("proposal_evidence", {}),
+                    },
+                    "price": (research_candidate.get("market_quote") or {}).get(
+                        "ask" if strategy_payload.get("position") == "LONG" else "bid"
+                    ) or research_candidate.get("price"),
+                }
                 risk_result = risk_agent.review_news_demo_candidate(
-                    candidate=research_candidate,
+                    candidate=selected_candidate,
                     strategy=strategy_payload,
                     account=account,
                     broker_snapshot=broker_snapshot,
@@ -4818,7 +4909,7 @@ async def run_etoro_news_research_cycle(settings: Optional[IntegrationSettings] 
                         risk_result = {**risk_result, "execution_ready": False,
                                        "execution_reasons": [*risk_result.get("execution_reasons", []), "Per-cycle order limit reached."]}
                     execution_result = execution_agent.review_news_demo_candidate(
-                        candidate=research_candidate,
+                        candidate=selected_candidate,
                         strategy=strategy_payload,
                         risk=risk_result,
                         evaluation=evaluation,
@@ -5051,7 +5142,9 @@ async def place_analysis_candidate_demo_order(trade_id: int) -> Dict[str, Any]:
     return await _place_analysis_candidate_demo_order_once(trade_id)
 
 
-async def _place_analysis_candidate_demo_order_once(trade_id: int, refresh_budget: int = 1) -> Dict[str, Any]:
+async def _place_analysis_candidate_demo_order_once(
+    trade_id: int, refresh_budget: int = 1, leverage_ceiling: Optional[int] = None,
+) -> Dict[str, Any]:
     """Refresh an expired pre-order calculation once under the existing account lease."""
     weekend_reason=weekend_entry_block_reason()
     if weekend_reason:raise ValueError(weekend_reason)
@@ -5141,10 +5234,9 @@ async def _place_analysis_candidate_demo_order_once(trade_id: int, refresh_budge
         raise ValueError('Order not submitted: ' + '; '.join(blockers))
     signal = str(candidate.get("signal"))
     trend = daily.get("trend_state")
+    # Start final revalidation from the original research bias. The Strategist
+    # repeats direction resolution using this fresh quote and completed data.
     side = "LONG" if signal == "bullish" else "SHORT"
-    side = select_entry_side({**candidate, 'volume_context': volume_context, 'market_quote': quote,
-        'daily_trend_context': daily, 'news_reaction': reaction},
-        get_agent_rules()['strategist'], get_agent_rules()['risk_manager'])
     entry = quote["ask" if side == "LONG" else "bid"]
     market_session_context = build_market_session_context(
         instrument=instrument, fundamentals=fundamentals, quote=quote,
@@ -5157,11 +5249,22 @@ async def _place_analysis_candidate_demo_order_once(trade_id: int, refresh_budge
         "recent_news": candidate.get("related_news") or [],
     })
     if not strategy.get("decision_gate", {}).get("accepted") or strategy.get("position") not in {"LONG", "SHORT"}:
-        raise ValueError("Fresh Strategist review did not approve this demo entry.")
+        detail = "; ".join(strategy.get("decision_gate", {}).get("rejection_reasons") or [])
+        raise ValueError("Fresh Strategist review did not approve this demo entry"
+                         + (f": {detail}" if detail else "."))
     side = strategy["position"]
+    candidate = {**candidate, "price": quote.get("ask" if side == "LONG" else "bid") or candidate.get("price"),
+                 "strategist_direction_evidence": {
+                     "side": side,
+                     "evidence": ((strategy.get("decision_gate") or {}).get("direction_resolution") or {})
+                                 .get("proposal_evidence", {}),
+                 }}
     atr14 = float(bars.iloc[-1]["atr14"]) if bars is not None and not bars.empty else None
+    risk_strategy = strategy
+    if leverage_ceiling is not None:
+        risk_strategy = {**strategy, "leverage": min(int(strategy.get("leverage") or leverage_ceiling), int(leverage_ceiling))}
     risk = RiskManagerAgent().review_news_demo_candidate(
-        candidate=candidate, strategy=strategy, account=account,
+        candidate=candidate, strategy=risk_strategy, account=account,
         broker_snapshot=snapshot, instrument=instrument, atr14=atr14,
     )
     if (risk.get("decision") != "accepted" or risk.get("execution_ready") is not True
@@ -5207,6 +5310,14 @@ async def _place_analysis_candidate_demo_order_once(trade_id: int, refresh_budge
         # Broker/API unavailability keeps the explicit configured estimate;
         # a verified cap violation remains a rejection.
         if "spending cap" in str(error):
+            if leverage > 1:
+                record_trade_event(trade_id, "risk", "risk_manager", "completed", "deferred",
+                    f"Broker what-if costs did not fit at {leverage}x; rerunning fresh Risk sizing at a lower leverage.",
+                    {"leverage": leverage, "next_leverage_ceiling": leverage-1,
+                     "reason": str(error), "broker_order_submitted": False})
+                return await _place_analysis_candidate_demo_order_once(
+                    trade_id, refresh_budget, leverage-1,
+                )
             raise
         cost_evidence["reason"] = str(error)
     except Exception as error:
@@ -5227,14 +5338,25 @@ async def _place_analysis_candidate_demo_order_once(trade_id: int, refresh_budge
         risk["estimated_costs"] += opening_cost
         risk["estimated_total_spend"] += opening_cost
         risk["estimated_net_target_profit"] -= opening_cost
-        if risk["estimated_net_target_profit"] <= 0 or risk["estimated_net_target_profit"] / risk["planned_stop_risk"] < float(get_agent_rules()["risk_manager"].get("minimum_reward_risk", 0)):
-            raise ValueError("Broker costs leave insufficient net target payoff or net reward/risk.")
+        if risk["estimated_net_target_profit"] <= 0:
+            raise ValueError("Broker costs eliminate the estimated positive net target payoff.")
     total_loss = risk['planned_stop_risk'] + risk['estimated_costs']
     risk_rules_now=get_agent_rules()['risk_manager']
     final_budget=min(float(get_agent_rules()['execution']['max_order_spend_usd'])*float(risk_rules_now.get('max_planned_loss_spend_pct',.1)),
                      units*float(entry)/leverage*float(risk_rules_now.get('max_planned_loss_margin_pct',.1)))
-    if total_loss>final_budget+1e-6 or risk['estimated_net_target_profit']<=0 or risk['estimated_net_target_profit']+1e-6<float(risk_rules_now.get('minimum_reward_risk',1))*total_loss:
-        raise ValueError('Final broker costs violate the cost-inclusive loss budget or minimum net reward/risk; no order submitted.')
+    if total_loss>final_budget+1e-6 or risk['estimated_net_target_profit']<=0 or risk['estimated_net_target_profit']+1e-6<float(risk_rules_now.get('minimum_reward_risk',0))*total_loss:
+        message = 'Final broker costs violate the cost-inclusive loss budget or minimum net reward/risk; no order submitted.'
+        if leverage > 1:
+            record_trade_event(trade_id, "risk", "risk_manager", "completed", "deferred",
+                f"{message} Rechecking with a lower leverage configuration.",
+                {"leverage": leverage, "next_leverage_ceiling": leverage-1,
+                 "total_loss": total_loss, "risk_budget": final_budget,
+                 "estimated_net_target_profit": risk['estimated_net_target_profit'],
+                 "broker_cost_evidence": cost_evidence, "broker_order_submitted": False})
+            return await _place_analysis_candidate_demo_order_once(
+                trade_id, refresh_budget, leverage-1,
+            )
+        raise ValueError(message)
     if risk.get("economic_gate"):
         gate = risk["economic_gate"]
         gate.update(actual_units=units, estimated_cost_per_unit=risk["estimated_costs"]/units,
@@ -5256,7 +5378,7 @@ async def _place_analysis_candidate_demo_order_once(trade_id: int, refresh_budge
             record_trade_event(trade_id, 'execution', 'execution', 'completed', 'deferred',
                 'Quote expired during pre-order review; refreshing account, strategy, sizing and costs before any submission.',
                 {'broker_order_submitted': False, 'quote_validation': quote.get('quote_validation'), 'quote_at': quote.get('quote_at')})
-            return await _place_analysis_candidate_demo_order_once(trade_id, refresh_budget-1)
+            return await _place_analysis_candidate_demo_order_once(trade_id, refresh_budget-1, leverage_ceiling)
         raise ValueError('The execution quote expired during review; fresh recalculation also expired. No order was sent.')
     reference = str(uuid.uuid4())
     policy = {"entry_submitted_at": datetime.now(timezone.utc).isoformat(), "sector": (candidate.get("fundamentals") or {}).get("sector"), "research_model": (candidate.get("ai_analysis") or {}).get("model"),
@@ -5287,9 +5409,9 @@ async def _place_analysis_candidate_demo_order_once(trade_id: int, refresh_budge
     if weekend_reason:raise ValueError(weekend_reason)
     conn = get_connection()
     cursor = conn.execute(
-        "UPDATE trades SET status='SUBMITTING', side=?, entry_price=?, current_price=?, quote_provider=?, quote_timestamp=?, quantity=?, leverage=?, stop_loss_price=?, take_profit_price=?, allocated_capital=?, strategy_version=?, policy_json=?, config_json=?, order_reference=? WHERE id=? AND status IN ('ANALYSIS_ONLY','DEFERRED_CAPACITY')",
+        "UPDATE trades SET status='SUBMITTING', side=?, entry_price=?, current_price=?, quote_provider=?, quote_timestamp=?, quantity=?, leverage=?, stop_loss_price=?, take_profit_price=?, allocated_capital=?, strategy_version=?, application_version=?, policy_json=?, config_json=?, order_reference=? WHERE id=? AND status IN ('ANALYSIS_ONLY','DEFERRED_CAPACITY')",
         (side, float(entry), float(entry), quote["provider"], quote["fetched_at"], units, leverage,
-         float(risk["proposed_stop"]), float(risk["proposed_take_profit"]), required_margin, WORKFLOW_VERSION,
+         float(risk["proposed_stop"]), float(risk["proposed_take_profit"]), required_margin, WORKFLOW_VERSION, APP_VERSION,
          json.dumps(policy), json.dumps(get_agent_rules()), reference, int(trade_id)),
     )
     conn.commit()
@@ -5484,9 +5606,7 @@ async def run_trading_cycle(use_openai: Optional[bool] = None) -> Dict[str, Any]
             }
 
         sector_allowed = candidate["sector"] in researcher_rules.get("allowed_sectors", ["Technology", "Energy"])
-        signal_decision = "accepted" if bool(researcher_rules.get("enabled", True)) and sector_allowed and candidate["signal"] != "neutral" and candidate["confidence"] >= float(
-            researcher_rules.get("min_confidence", 0.6)
-        ) else "rejected"
+        signal_decision = "accepted" if bool(researcher_rules.get("enabled", True)) and sector_allowed else "rejected"
         save_signal(
             sector=candidate["sector"],
             signal=candidate["signal"],
@@ -5723,7 +5843,7 @@ async def run_trading_cycle(use_openai: Optional[bool] = None) -> Dict[str, Any]
             cycle_trades.append(trade_result)
             continue
 
-        success_ranking = calculate_candidate_success_score(candidate, strategy, risk)
+        market_evidence_priority = calculate_market_evidence_priority(candidate, strategy, risk)
         approved_candidates.append({
             "trade_id": trade_id,
             "candidate": candidate,
@@ -5734,14 +5854,13 @@ async def run_trading_cycle(use_openai: Optional[bool] = None) -> Dict[str, Any]
             "stop_loss_price": stop_loss_price,
             "take_profit_price": take_profit_price,
             "price_note": price_note,
-            "success_ranking": success_ranking,
+            "market_evidence_priority": market_evidence_priority,
         })
 
     ranked_candidates = sorted(
         approved_candidates,
         key=lambda item: (
-            -item["success_ranking"]["score"],
-            -item["candidate"]["confidence"],
+            -item["market_evidence_priority"]["score"],
             item["candidate"]["ticker"],
         ),
     )
@@ -5752,11 +5871,11 @@ async def run_trading_cycle(use_openai: Optional[bool] = None) -> Dict[str, Any]
         candidate = item["candidate"]
         strategy = item["strategy"]
         trade_result = item["trade_result"]
-        selection_score = item["success_ranking"]["score"]
+        selection_score = item["market_evidence_priority"]["score"]
         selection_details = {
             "selection_rank": rank,
             "selection_score": selection_score,
-            "success_ranking": item["success_ranking"],
+            "market_evidence_priority": item["market_evidence_priority"],
             "execution_limit": max_trades,
             "risk_review": item["risk"].get("trend_review"),
         }
@@ -5929,7 +6048,7 @@ async def run_trading_cycle(use_openai: Optional[bool] = None) -> Dict[str, Any]
             "approved_candidate_count": len(approved_candidates),
             "opened_count": opened_count,
             "max_trades_per_cycle": max_trades,
-            "ranking_method": approved_candidates[0]["success_ranking"]["method"] if approved_candidates else "No candidates passed all gates.",
+            "ranking_method": approved_candidates[0]["market_evidence_priority"]["method"] if approved_candidates else "No candidates passed all gates.",
         },
     )
 

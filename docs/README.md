@@ -1,20 +1,16 @@
 # Documentation
 
-Current runtime: one local Docker worker; database volume `finbot_migrated_20261022`.
-Start with [the project README](../README.md). Current guidance is in `reference/`.
+Start with the [project README](../README.md), then read [the current handoff](reference/CONTEXT.md) and only the reference pages relevant to the task.
 
-- [BROKER_ARCHITECTURE](reference/BROKER_ARCHITECTURE.md)
-- [CONFIGURATION](reference/CONFIGURATION.md)
-- [HISTORICAL_EXIT_COMPARISONS](reference/HISTORICAL_EXIT_COMPARISONS.md)
-- [HOSTING](reference/HOSTING.md)
-- [IMPLEMENTATION_REPORT](reference/IMPLEMENTATION_REPORT.md)
-- [LOCAL_MVP](reference/LOCAL_MVP.md)
-- [MULTITENANCY](reference/MULTITENANCY.md)
-- [POSITION_MANAGEMENT](reference/POSITION_MANAGEMENT.md)
-- [REPORTING_CONTRACT](reference/REPORTING_CONTRACT.md)
-- [TELEGRAM](reference/TELEGRAM.md)
-
-Dated audits, migration artifacts and retired tools are in private verified archives; see [WORKSPACE.md](reference/WORKSPACE.md).
-
+- [Broker architecture](reference/BROKER_ARCHITECTURE.md)
+- [Configuration](reference/CONFIGURATION.md)
+- [Historical exit comparisons](reference/HISTORICAL_EXIT_COMPARISONS.md)
+- [Hosting and backups](reference/HOSTING.md)
+- [Implementation report](reference/IMPLEMENTATION_REPORT.md)
+- [Operating contract and strategy rules](reference/LOCAL_MVP.md)
+- [Multitenancy](reference/MULTITENANCY.md)
+- [Position management](reference/POSITION_MANAGEMENT.md)
+- [Reporting contract](reference/REPORTING_CONTRACT.md)
+- [Telegram](reference/TELEGRAM.md)
+- [Dated implementation history](reference/IMPLEMENTATION_HISTORY.md)
 - [Workspace inventory](reference/WORKSPACE.md)
-- [Current handoff](reference/CONTEXT.md)
