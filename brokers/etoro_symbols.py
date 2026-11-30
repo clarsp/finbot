@@ -10,6 +10,20 @@ from .parsing import _etoro_instrument_id
 # Verified against the authenticated broker search on 29 October 2026.
 # eToro CVX is a crypto asset; the NYSE Chevron equity is CVX.US / 1014.
 ALIASES = {
+    'T': {
+        'company_name': 'AT&T Inc.',
+        'broker_symbol': 'T.US',
+        'instrument_id': 1030,
+        'asset_classes': ('stocks', 'stock', 'equity', 'equities'),
+        'exchanges': ('nyse', 'new york stock exchange'),
+    },
+    'STM': {
+        'company_name': 'STMicroelectronics N.V.',
+        'broker_symbol': 'STM.US',
+        'instrument_id': 8683,
+        'asset_classes': ('stocks', 'stock', 'equity', 'equities'),
+        'exchanges': ('nyse', 'new york stock exchange'),
+    },
     'CVX': {
         'company_name': 'Chevron',
         'broker_symbol': 'CVX.US',

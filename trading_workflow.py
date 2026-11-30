@@ -538,11 +538,16 @@ def recent_entry_requirements(candidate, side, rules):
                 setup['reasons'].append('Fresh post-news price displacement and follow-through do not confirm the selected reversal direction.')
         except (KeyError, TypeError, ValueError, OverflowError):
             setup['reasons'].append('Fresh post-news reaction evidence is unavailable for the selected reversal direction.')
-        if combined_confirmation:
+        # This is a news-triggered reversal framework: technical agreement can
+        # strengthen a measured reaction, but cannot replace the catalyst-to-
+        # price link itself.
+        if combined_confirmation and reaction.get('available'):
             setup.update(approved=True, framework='COMBINED_MARKET_EVIDENCE_REVERSAL',
                          confirmation_source='strategist_combined_market_evidence',
                          score=float(direction_scores.get(side, 0)),
                          evidence_groups=sorted(fresh_market_groups))
+        elif combined_confirmation:
+            setup['reasons'].append('Fresh market groups agree, but no identifiable post-news reaction anchors the countertrend setup.')
         required = 0.0
         result['setup'] = setup
         measured = bool(setup.get('approved'))

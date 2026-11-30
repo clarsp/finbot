@@ -31,6 +31,24 @@ class SymbolMappingTests(unittest.TestCase):
             self.assertEqual(i['symbol_resolution']['method'],'verified_alias');self.assertTrue(i['supported_asset'])
             self.assertEqual(rows,before)
 
+    def test_t_and_stm_map_to_verified_nyse_listings(self):
+        cases = (
+            ('T', 'T.US', 1030),
+            ('STM', 'STM.US', 8683),
+        )
+        for research_symbol, broker_symbol, instrument_id in cases:
+            item = {
+                'instrumentId': instrument_id,
+                'internalSymbolFull': broker_symbol,
+                'internalAssetClassName': 'Stocks',
+                'internalExchangeName': 'NYSE',
+            }
+            with self.subTest(symbol=research_symbol):
+                resolved = select_instrument(research_symbol, [item])
+                self.assertEqual(search_symbol(research_symbol), broker_symbol)
+                self.assertEqual(resolved['_finbot_resolution']['instrument_id'], instrument_id)
+                self.assertEqual(resolved['_finbot_resolution']['method'], 'verified_alias')
+
     def test_quote_and_order_use_the_same_mapping_and_preserve_research_symbol(self):
         a=self.adapter([equity()]);a.get_rate=Mock(return_value={'bid':150,'ask':150.1,'date':datetime.now(timezone.utc).isoformat(),'quoteType':'realtime'})
         q=a.get_quote('CVX');self.assertTrue(q['executable'])
@@ -78,6 +96,8 @@ class SymbolMappingTests(unittest.TestCase):
     def test_unmapped_symbols_do_not_acquire_guessed_suffixes(self):
         with self.assertRaisesRegex(ValueError,'No unverified alias'):
             select_instrument('SSAB-A.ST',[{**equity(),'internalSymbolFull':'SSAB-A'}])
+        with self.assertRaisesRegex(ValueError,'No unverified alias'):
+            select_instrument('GOOGN',[{**equity(),'internalSymbolFull':'GOOG'}])
         self.assertEqual(search_symbol('TSM'),'TSM')
 
     def test_mapping_does_not_override_closed_or_disabled_instrument_flags(self):

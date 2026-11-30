@@ -60,12 +60,20 @@ The eToro adapter translates only at its public quote/instrument, cost-estimate
 and order boundary. Verified aliases live in `brokers/etoro_symbols.py`; a future
 broker owns its own translation without changing Researcher/Strategist logic.
 
-The first verified alias is Chevron: research `CVX` → eToro `CVX.US`, instrument
-1014, equity on NYSE. The broker's exact `CVX` refers to a different crypto asset
-(instrument 100512). The alias pins the broker symbol, instrument ID, asset class
-and exchange; unexpected or missing identity data blocks resolution. No other
-listing or ticker suffix is guessed. In particular, SSAB-A.ST remains unresolved
-until a corresponding broker instrument is verified.
+Verified aliases include Chevron: research `CVX` → eToro `CVX.US`, instrument
+1014, equity on NYSE; AT&T: `T` → `T.US`, instrument 1030, stock on NYSE; and
+STMicroelectronics: `STM` → `STM.US`, instrument 8683, stock on NYSE. These
+instrument IDs and identities were checked through the authenticated broker's
+read-only search on 30 November 2026. The broker's exact `CVX` refers to a
+different crypto asset (instrument 100512). Each alias pins the broker symbol,
+instrument ID, asset class and exchange; unexpected or missing identity data
+blocks resolution. No other listing or ticker suffix is guessed. In particular,
+SSAB-A.ST remains unresolved until a corresponding broker instrument is verified.
+
+Yahoo's `relatedTickers` metadata is not sufficient by itself to create a
+candidate. A related symbol must also appear as a primary ticker in the same
+discovery batch; this avoids promoting noncanonical tags such as `GOOGN`, which
+did not resolve as an eToro instrument.
 
 Unmapped tickers retain unique exact-symbol matching. Multiple conflicting
 matches are an explicit ambiguity error, never a first-result choice. Identical

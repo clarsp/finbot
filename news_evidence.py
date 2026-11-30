@@ -12,6 +12,10 @@ RESEARCH_PROMPT_VERSION = "news_market_horizon_v3"
 RESEARCH_TTL_SECONDS = 6 * 3600
 NEUTRAL_TTL_SECONDS = 2 * 3600
 
+# These symbols are ordinary words or common abbreviations. A bare symbol
+# match (e.g. "cost cuts" for COST) is too weak to establish company relevance.
+AMBIGUOUS_TICKERS = {"COST", "ALL", "ON", "CAT", "GPS", "KEY", "LOVE", "LOW", "POOL", "RACE", "RUN", "SO", "TAP", "ULTA", "USB", "NOW"}
+
 
 def select_headlines(ticker, company_name, articles, limit=8):
     """Rank textual relevance above provider association; keep uncertain evidence.
@@ -25,7 +29,9 @@ def select_headlines(ticker, company_name, articles, limit=8):
     aliases += {"AMZN": ["Amazon"], "GOOG": ["Google", "Alphabet"],
                 "GOOGL": ["Google", "Alphabet"], "META": ["Meta", "Facebook"],
                 "MA": ["Mastercard"], "FCEL": ["FuelCell"]}.get(ticker.upper(), [])
-    pattern = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(x) for x in aliases + [ticker]) + r")(?!\w)", re.I)
+    symbol = str(ticker).upper()
+    ticker_pattern = re.compile(r"(?:\$" + re.escape(symbol) + r"\b|\(" + re.escape(symbol) + r"\)|\b" + re.escape(symbol) + r"\.(?:US|NYSE|NASDAQ)\b)", re.I)
+    company_pattern = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(x) for x in aliases) + r")(?!\w)", re.I) if aliases else None
     index_pattern = re.compile(r"S\s*&\s*P\s*500|S&P500|Federal Reserve|\bFed\b|inflation|nonfarm|payrolls|Treasury yields|US stocks|U\.S\. stocks", re.I)
     seen = set()
     ranked = []
@@ -37,10 +43,17 @@ def select_headlines(ticker, company_name, articles, limit=8):
         if identity in seen:
             continue
         seen.add(identity)
-        if ticker.upper() in SP500:
+        if symbol in SP500:
             score = 3 if index_pattern.search(title) else 2 if index_pattern.search(summary) else 0
         else:
-            score = 3 if pattern.search(title) else 2 if pattern.search(summary) else 0
+            direct_title = bool((company_pattern and company_pattern.search(title)) or ticker_pattern.search(title))
+            direct_summary = bool((company_pattern and company_pattern.search(summary)) or ticker_pattern.search(summary))
+            # Bare ticker tokens remain usable for non-ambiguous symbols only.
+            if symbol not in AMBIGUOUS_TICKERS:
+                bare = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)", re.I)
+                direct_title = direct_title or bool(bare.search(title))
+                direct_summary = direct_summary or bool(bare.search(summary))
+            score = 3 if direct_title else 2 if direct_summary else 0
         try:
             stamp = datetime.fromisoformat(str(article.get("published_at") or "").replace("Z", "+00:00"))
             stamp = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp

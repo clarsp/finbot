@@ -156,6 +156,24 @@ class RecoveryManager:
         self.event(action['trade_id'],'recovery','position_manager','completed','accepted',message,
             {'action_id':action['id'],'kind':action['kind'],'state':state})
 
+    def resolve_closed_entry_from_history(self, trade, closed_position):
+        """Resolve a stale entry lookup only when the linked broker fill is closed in history."""
+        action=self.get(trade['id'],'entry')
+        if not action or action['state']!='EXECUTION_REPORTED':return False
+        position_id=str(trade.get('broker_position_id') or '').removesuffix('.0')
+        history_id=str(closed_position.get('position_id') or '').removesuffix('.0')
+        if not position_id or position_id!=history_id:return False
+        if action.get('position_id') and str(action['position_id']).removesuffix('.0')!=position_id:return False
+        trade_order=str(trade.get('broker_order_id') or '').removesuffix('.0')
+        action_order=str(action.get('order_id') or '').removesuffix('.0')
+        if trade_order and action_order and trade_order!=action_order:return False
+        evidence={**action.get('evidence',{}),'closed_history_confirmation':{
+            'position_id':history_id,'closed_at':closed_position.get('closed_at'),
+            'net_profit':closed_position.get('net_profit'),'fees':closed_position.get('fees')}}
+        self.update(action,evidence=evidence)
+        self.finish(action,'RESOLVED','Broker closed-position history confirms the reported entry completed and the linked position has closed.')
+        return True
+
     def import_legacy(self, trade, position=None):
         """Import acknowledged historical operations; never re-send on migration."""
         now=self.clock();policy=json.loads(trade.get('policy_json') or '{}')

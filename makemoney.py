@@ -2,6 +2,7 @@ from recent_trend import recent_trend_note
 from volume_context import load_volume_context, adjusted_rules, decision_note
 from brokers.factory import demo_execution_enabled, account_lease_name
 from brokers.contracts import instrument_blockers, validate_runtime_binding
+from brokers.quotes import ENTRY_MAX_QUOTE_AGE_SECONDS
 import asyncio
 import base64
 import hashlib
@@ -151,7 +152,7 @@ DEFAULT_AGENT_RULES: Dict[str, Dict[str, Any]] = {
         "protection_slippage_bps": 10.0,
         "target_reward_risk": 1.5,
         "max_target_atr_multiple": 3.0,
-        "shadow_tracking_enabled": True,
+        "shadow_tracking_enabled": False,
         "shadow_stop_atr_multiples": [2.0, 3.0],
         "shadow_target_atr_multiples": [1.0, 2.0],
         "shadow_horizons_hours": [168.0, 336.0],
@@ -369,6 +370,19 @@ async def _manage_etoro_demo_positions(settings=None) -> dict:
     rows = [dict(r) for r in conn.execute("SELECT * FROM trades WHERE status IN ('SUBMITTING','SUBMITTED_PENDING_RECONCILIATION','OPEN','RECONCILIATION_REQUIRED','EXIT_PENDING','CLOSED_PNL_UNAVAILABLE') AND (broker_order_id IS NOT NULL OR broker_position_id IS NOT NULL OR order_reference IS NOT NULL)")]
     conn.close()
     closed = {str(p["position_id"]): p for p in history.get("positions", []) if p.get("position_id")} if isinstance(history, dict) and history.get("available") else {}
+    if isinstance(history, dict) and history.get('available'):
+        conn=get_connection()
+        try:
+            completed_entry_trades=[dict(r) for r in conn.execute("""SELECT t.* FROM trades t
+                JOIN broker_actions a ON a.trade_id=t.id AND a.kind='entry'
+                WHERE a.state='EXECUTION_REPORTED' AND t.status IN ('CLOSED','CLOSED_PNL_UNAVAILABLE')
+                AND t.broker_position_id IS NOT NULL""")]
+        finally:conn.close()
+        for completed_trade in completed_entry_trades:
+            position_id=str(completed_trade.get('broker_position_id') or '').removesuffix('.0')
+            completed=closed.get(position_id)
+            if completed:
+                recovery.resolve_closed_entry_from_history(completed_trade,completed)
     for trade in rows:
         position_id = str(trade.get("broker_position_id") or "").removesuffix(".0")
         position = next((p for p in positions if str(p.get("position_id")).removesuffix(".0") == position_id), None)
@@ -589,6 +603,7 @@ def ensure_db() -> None:
         CREATE TABLE IF NOT EXISTS auth_sessions (token_id TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS company_analytics (id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT NOT NULL UNIQUE, company_name TEXT NOT NULL, sector TEXT NOT NULL, times_analyzed INTEGER NOT NULL DEFAULT 1, last_analyzed_at TEXT NOT NULL, last_signal TEXT, last_confidence REAL, avg_confidence REAL NOT NULL DEFAULT 0.0, trade_count INTEGER NOT NULL DEFAULT 0, trades_accepted INTEGER NOT NULL DEFAULT 0, acceptance_rate REAL NOT NULL DEFAULT 0.0, last_updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS research_cycle_companies (id INTEGER PRIMARY KEY AUTOINCREMENT, cycle_timestamp TEXT NOT NULL, ticker TEXT NOT NULL, signal TEXT NOT NULL, confidence REAL NOT NULL, UNIQUE(cycle_timestamp, ticker));
+        CREATE TABLE IF NOT EXISTS deferred_market_candidates (symbol TEXT PRIMARY KEY, trade_id INTEGER NOT NULL, headlines_json TEXT NOT NULL, catalyst_expires_at REAL NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS test_workflows (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, symbol TEXT NOT NULL, amount REAL NOT NULL, status TEXT NOT NULL, broker_order_id TEXT, broker_position_id TEXT, details_json TEXT NOT NULL DEFAULT '{}');
         """
     )
@@ -1214,6 +1229,50 @@ def get_research_schedule(now: Optional[datetime] = None) -> Dict[str, Any]:
 
 
 @permission('viewer')
+def get_latest_openai_research_failure() -> Optional[Dict[str, Any]]:
+    conn = get_connection()
+    try:
+        failure = conn.execute(
+            """
+            SELECT id, created_at,
+                   json_extract(details, '$.openai.error_type') AS error_type,
+                   json_extract(details, '$.openai.error_details.status_code') AS status_code,
+                   json_extract(details, '$.openai.error_details.code') AS error_code,
+                   json_extract(details, '$.openai.error_details.request_id') AS request_id
+            FROM agent_events
+            WHERE agent_name = 'researcher'
+              AND action = 'dynamic_news_research'
+              AND json_type(details, '$.openai.error_details') = 'object'
+            ORDER BY id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        if failure is None:
+            return None
+        latest_success = conn.execute(
+            """
+            SELECT MAX(id)
+            FROM agent_events
+            WHERE agent_name = 'researcher'
+              AND action = 'dynamic_news_research'
+              AND json_extract(details, '$.openai.status') = 'available'
+            """
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    if latest_success is not None and latest_success > failure["id"]:
+        return None
+    return {
+        "created_at": failure["created_at"],
+        "error_type": failure["error_type"],
+        "status_code": failure["status_code"],
+        "error_code": failure["error_code"],
+        "request_id": failure["request_id"],
+    }
+
+
+@permission('viewer')
 def get_latest_research_cycle_status() -> Optional[Dict[str, Any]]:
     conn = get_connection()
     candidate_pool = conn.execute(
@@ -1641,6 +1700,13 @@ def update_agent_rules(agent_name: str, new_rules: Dict[str, Any]) -> Dict[str, 
     )
     conn.commit()
     conn.close()
+    if agent_name == 'risk_manager' and merged.get('shadow_tracking_enabled') is False:
+        conn=get_connection()
+        try:
+            shadow_tracking.disable_active(conn)
+            conn.commit()
+        finally:
+            conn.close()
     return merged
 
 
@@ -2129,7 +2195,7 @@ def get_trade_history(start_at: Optional[str] = None, end_at: Optional[str] = No
             # Earlier news-cycle rows were all stored as ANALYSIS_ONLY unless the
             # Researcher rejected them. Derive the visible status from their saved
             # gate events without rewriting historical database records.
-            if item.get("status") == "ANALYSIS_ONLY" and item.get("signal_provider") == "Yahoo Finance News + OpenAI research":
+            if item.get("status") == "ANALYSIS_ONLY" and "OpenAI research" in str(item.get("signal_provider") or ""):
                 stages = {event["stage"]: event for event in item["events"]}
                 research_event = stages.get("research")
                 strategy_event = stages.get("strategy")
@@ -2159,6 +2225,7 @@ VALIDATION_STAGE_FOR_STATUS = {
     "RECONCILIATION_REQUIRED": "execution",
     "CLOSED_PNL_UNAVAILABLE": "execution",
     "REJECTED_RESEARCH": "research",
+    "RESEARCH_UNAVAILABLE": "research",
     "REJECTED_STRATEGY": "strategy",
     "REJECTED_RISK": "risk",
     "REJECTED_EXECUTION": "execution",
@@ -2929,7 +2996,48 @@ def get_dashboard_summary(start_at: Optional[str] = None, end_at: Optional[str] 
     }
 
 
+def _research_error_details(error: Exception) -> Dict[str, Any]:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", {}) or {}
+    body = getattr(error, "body", None)
+    api_error = body.get("error", body) if isinstance(body, dict) else {}
+    if not isinstance(api_error, dict):
+        api_error = {}
+    status_code = getattr(error, "status_code", None) or getattr(response, "status_code", None)
+    try:
+        status_code = int(status_code) if status_code is not None else None
+    except (TypeError, ValueError):
+        status_code = None
+    code = getattr(error, "code", None) or api_error.get("code")
+    request_id = getattr(error, "request_id", None) or headers.get("x-request-id")
+    header_names = (
+        "retry-after",
+        "x-ratelimit-limit-requests",
+        "x-ratelimit-remaining-requests",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-limit-tokens",
+        "x-ratelimit-remaining-tokens",
+        "x-ratelimit-reset-tokens",
+    )
+    rate_limit_headers = {
+        name: str(headers[name])
+        for name in header_names
+        if name in headers and headers[name] is not None
+    }
+    return {
+        "error_type": type(error).__name__,
+        "status_code": status_code,
+        "code": str(code)[:100] if code is not None else None,
+        "request_id": str(request_id)[:120] if request_id is not None else None,
+        "rate_limit_headers": rate_limit_headers,
+        "rate_limited": type(error).__name__ == "RateLimitError" or status_code == 429,
+    }
+
+
 class ResearcherAgent:
+    def __init__(self):
+        self._rate_limit_details: Optional[Dict[str, Any]] = None
+
     async def analyze_news_candidate(
         self,
         *,
@@ -2970,6 +3078,16 @@ class ResearcherAgent:
             conn.close()
         if prior:
             return {**prior, "headline_selection": selection}
+        if self._rate_limit_details:
+            return {
+                "status": "unavailable",
+                "reason": "Research paused for this cycle after an OpenAI rate-limit response.",
+                "signal": "neutral",
+                "confidence": 0.0,
+                "error_type": self._rate_limit_details["error_type"],
+                "error_details": {**self._rate_limit_details, "circuit_open": True},
+                "rate_limited": True,
+            }
         try:
             result = await research_adapter.research(subject)
             result = {**result, "status": "available", "headline_selection": selection}
@@ -2981,11 +3099,17 @@ class ResearcherAgent:
             return result
         except Exception as error:
             logger.warning("Researcher OpenAI analysis failed for %s: %s", ticker, type(error).__name__)
+            error_details = _research_error_details(error)
+            if error_details["rate_limited"]:
+                self._rate_limit_details = error_details
             return {
                 "status": "unavailable",
                 "reason": f"Research request failed ({type(error).__name__}).",
                 "signal": "neutral",
                 "confidence": 0.0,
+                "error_type": error_details["error_type"],
+                "error_details": error_details,
+                "rate_limited": error_details["rate_limited"],
             }
 
     def _next_payload_for_sector(self, sector: str) -> Dict[str, Any]:
@@ -3381,7 +3505,7 @@ class RiskManagerAgent:
             execution_reasons.append("Broker quote unavailable: " + str(quote.get("reason") or "no valid bid/ask prices were obtained"))
         elif quote.get("executable") is False:
             execution_reasons.append("Broker quote is not executable: " + str(quote.get("reason") or "quote eligibility or freshness could not be verified"))
-        elif quote.get("fetched_at") and not is_fresh_broker_quote(quote):
+        elif quote.get("fetched_at") and not is_fresh_broker_quote(quote, max_age_seconds=ENTRY_MAX_QUOTE_AGE_SECONDS):
             execution_reasons.append("Broker quote expired; a new executable quote is required.")
         valid_atr = False
         try:
@@ -3621,7 +3745,7 @@ class PositionManagerAgent:
             conn.commit();result['audit_id']=cursor.lastrowid
         finally:conn.close()
         record_agent_event('position_manager','completed','configuration_audit',
-            f"Configuration audit: {result['total_trades_audited']} checked, {result['trades_with_issues']} with issues (latest 50 eligible).",
+            f"Active-position configuration audit: {result['total_trades_audited']} checked, {result['trades_with_issues']} with actionable issues.",
             'attention' if result['trades_with_issues'] else 'observed',{'audit_id':result['audit_id'],'trades_with_issues':result['trades_with_issues']})
         return result
 
@@ -3660,6 +3784,8 @@ class PositionManagerAgent:
 
     async def observe_shadow_exits(self, adapter):
         access.require_profile('operator')
+        if not get_agent_rules().get('risk_manager', {}).get('shadow_tracking_enabled', False):
+            return {'status': 'paused', 'quotes_requested': 0, 'completed': 0}
         # Runs under the same account lease as normal position maintenance.
         conn = get_connection()
         instruments = [r[0] for r in conn.execute("SELECT DISTINCT instrument_id FROM shadow_exits WHERE status='ACTIVE'")]
@@ -4293,11 +4419,11 @@ class TradeConfigurationAuditor:
         return result
     
     def audit_all_trades(self) -> Dict[str, Any]:
-        """Audit all OPEN and recently CLOSED trades."""
+        """Audit current broker-linked positions for issues that can still be acted on."""
         access.require_profile('operator')
         conn = get_connection()
         trades = conn.execute(
-            "SELECT id FROM trades WHERE status IN ('OPEN', 'CLOSED', 'CLOSED_PNL_UNAVAILABLE', 'RECONCILIATION_REQUIRED', 'EXIT_PENDING') ORDER BY created_at DESC,id DESC LIMIT 50"
+            "SELECT id FROM trades WHERE status IN ('OPEN', 'RECONCILIATION_REQUIRED', 'EXIT_PENDING', 'SUBMITTED_PENDING_RECONCILIATION') AND broker_position_id IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 50"
         ).fetchall()
         conn.close()
         
@@ -4305,7 +4431,7 @@ class TradeConfigurationAuditor:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "total_trades_audited": len(trades),
             "audit_log_file": str(self.audit_log_path),
-            "trades_audited": [], "results": [], "scope": "latest_50_eligible_trades"
+            "trades_audited": [], "results": [], "scope": "latest_50_active_broker_positions"
         }
         
         for trade in trades:
@@ -4336,8 +4462,13 @@ def _parse_risk_setting(name: str, default: float) -> float:
 
 
 def group_news_candidates(articles: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
-    """Group ticker-tagged news without requiring publication timestamps."""
+    """Group primary tickers and related tickers independently discovered in this batch."""
     grouped: Dict[str, List[Dict[str, Any]]] = {}
+    primary_tickers = {
+        str(article.get("ticker") or "").strip().upper()
+        for article in articles
+        if re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", str(article.get("ticker") or "").strip().upper())
+    }
     for article in articles:
         ticker = str(article.get("ticker") or "").strip().upper()
         published_at = str(article.get("published_at") or "").strip()
@@ -4353,11 +4484,21 @@ def group_news_candidates(articles: List[Dict[str, Any]]) -> Dict[str, List[Dict
                 article = {**article, "published_at": None}
         else:
             article = {**article, "published_at": None}
-        tickers = list(dict.fromkeys([ticker, *(article.get("related_tickers") or [])]))
+        related_tickers = [
+            str(related).strip().upper()
+            for related in (article.get("related_tickers") or [])
+            if str(related).strip().upper() in primary_tickers
+        ]
+        tickers = list(dict.fromkeys([ticker, *related_tickers]))
         for related in tickers:
             related = str(related).upper()
             if re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", related):
-                grouped.setdefault(related, []).append({**article, "ticker": related})
+                grouped.setdefault(related, []).append({
+                    **article,
+                    "ticker": related,
+                    "candidate_source_ticker": ticker,
+                    "ticker_association": "primary" if related == ticker else "related_ticker",
+                })
     return grouped
 
 
@@ -4590,6 +4731,8 @@ def news_candidate_lifecycle_status(
     """Persist the terminal analysis/execution gate in the lifecycle status."""
     if research_decision == "rejected":
         return "REJECTED_RESEARCH"
+    if research_decision == "unavailable":
+        return "RESEARCH_UNAVAILABLE"
     if strategy_result.get("decision") == "rejected":
         return "REJECTED_STRATEGY"
     if risk_result.get("decision") == "rejected":
@@ -4676,6 +4819,24 @@ async def run_etoro_news_research_cycle(settings: Optional[IntegrationSettings] 
     volume_by_symbol = dict(await asyncio.gather(*(volume_for(symbol) for symbol, _ in pool)))
     from volume_context import prioritize
     candidates += prioritize(pool, volume_by_symbol, max_candidates - len(candidates))
+    conn = get_connection()
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    expired_deferred = conn.execute("SELECT trade_id FROM deferred_market_candidates WHERE catalyst_expires_at <= ?", (now_epoch,)).fetchall()
+    for expired in expired_deferred:
+        conn.execute("UPDATE trades SET status='ANALYSIS_ONLY', notes=COALESCE(notes,'') || ' Deferred post-open review expired with its catalyst.' WHERE id=? AND status='DEFERRED_MARKET_CLOSED'", (expired['trade_id'],))
+    conn.execute("DELETE FROM deferred_market_candidates WHERE catalyst_expires_at <= ?", (now_epoch,))
+    deferred_rows = conn.execute("SELECT symbol,trade_id,headlines_json FROM deferred_market_candidates").fetchall()
+    conn.commit()
+    conn.close()
+    deferred_by_symbol = {row['symbol']: dict(row) for row in deferred_rows}
+    present = {symbol for symbol, _ in candidates}
+    for symbol, deferred in deferred_by_symbol.items():
+        if symbol not in present:
+            try:
+                saved_headlines = json.loads(deferred['headlines_json'])
+            except (TypeError, ValueError):
+                saved_headlines = []
+            candidates.append((symbol, saved_headlines))
     signals: Dict[str, Dict[str, Any]] = {}
     research_results: List[Dict[str, Any]] = []
     submitted_this_cycle = 0
@@ -4720,11 +4881,34 @@ async def run_etoro_news_research_cycle(settings: Optional[IntegrationSettings] 
             quote=quote,
         )
 
+        deferred = deferred_by_symbol.get(ticker)
+        if deferred:
+            rules = get_agent_rules().get('strategist', DEFAULT_AGENT_RULES['strategist'])
+            opening_buffer = int(rules.get('avoid_opening_minutes', 15))
+            session_ready = bool(market_session_context.get('is_regular_session')) and int(
+                market_session_context.get('minutes_from_open') or 0
+            ) >= opening_buffer
+            if not session_ready:
+                # Keep the persisted candidate dormant until its own exchange
+                # has formed the configured opening range.
+                continue
+            saved = json.loads(deferred['headlines_json'])
+            known = {str(item.get('url') or item.get('title') or '').casefold() for item in headlines}
+            headlines = list(headlines) + [item for item in saved
+                if str(item.get('url') or item.get('title') or '').casefold() not in known]
+            collected_headlines = headlines
+            headlines, headline_selection = select_headlines(ticker, company_name, collected_headlines)
+
         # Compare with the time the quote was checked, not the start of the
         # whole research cycle; network and AI work can take longer than 60s.
-        quote_fresh = is_fresh_broker_quote(quote)
+        quote_fresh = is_fresh_broker_quote(quote, max_age_seconds=ENTRY_MAX_QUOTE_AGE_SECONDS)
 
-        reaction = await asyncio.to_thread(load_news_reaction, ticker, headlines)
+        # Only company-linked headlines may anchor a measured post-news move.
+        # Provider-associated and ambiguous-ticker stories remain available to
+        # Researcher for relevance review, but cannot define the event time.
+        reaction_headlines = [article for article in headlines
+                              if article.get('selection_relevance') == 'direct_text_match']
+        reaction = await asyncio.to_thread(load_news_reaction, ticker, reaction_headlines)
         volume_context = volume_by_symbol.get(ticker)
         if volume_context is None:
             volume_context = await asyncio.to_thread(load_volume_context, ticker)
@@ -4829,9 +5013,21 @@ async def run_etoro_news_research_cycle(settings: Optional[IntegrationSettings] 
                                          'reused':True,'signal':signal,'confidence':confidence}
             researcher_result['evidence']={'evidence_ref':f"evidence_blobs:{reference['evidence_hash']}",
                                            'research_reuse':reference,'headline_selection':headline_selection}
+        research_event_message = (
+            f"{ticker}: {signal} research; {researcher_result['headline_count']} "
+            f"of {len(collected_headlines)} collected headlines analyzed."
+        )
+        if researcher_result["status"] == "unavailable":
+            error_details = ai_result.get("error_details") or {}
+            diagnostic = error_details.get("code") or error_details.get("status_code") or ai_result.get("error_type")
+            research_event_message = (
+                f"{ticker}: research unavailable"
+                + (f" ({diagnostic})" if diagnostic else "")
+                + f"; {researcher_result['headline_count']} of {len(collected_headlines)} collected headlines analyzed."
+            )
         record_agent_event(
             "researcher", researcher_result["status"], "dynamic_news_research",
-            f"{ticker}: {signal} research; {researcher_result['headline_count']} of {len(collected_headlines)} collected headlines analyzed.",
+            research_event_message,
             research_decision, researcher_result,
         )
 
@@ -5011,6 +5207,34 @@ async def run_etoro_news_research_cycle(settings: Optional[IntegrationSettings] 
             quote_provider=str(quote.get("provider") or "unknown"),
             quote_timestamp=quote.get("fetched_at"),
         )
+        if deferred:
+            signal_result['recheck_of_trade_id'] = int(deferred['trade_id'])
+            conn = get_connection()
+            conn.execute("UPDATE trades SET notes=COALESCE(notes,'') || ? WHERE id=?",
+                         (f' Post-open recheck of deferred lifecycle #{int(deferred["trade_id"])}.', trade_id))
+            conn.execute('DELETE FROM deferred_market_candidates WHERE symbol=?', (ticker,))
+            conn.commit()
+            conn.close()
+        elif (research_decision == 'accepted' and strategy_result['decision'] == 'rejected'
+              and not market_session_context.get('is_regular_session')
+              and headline_selection.get('direct_text_matches', 0) > 0):
+            newest = newest_known_article_time([
+                article for article in headlines
+                if article.get('selection_relevance') == 'direct_text_match'
+            ])
+            if newest and 0 <= now_epoch - newest <= 24 * 3600:
+                conn = get_connection()
+                conn.execute("""INSERT OR REPLACE INTO deferred_market_candidates
+                    (symbol,trade_id,headlines_json,catalyst_expires_at) VALUES (?,?,?,?)""",
+                    (ticker, trade_id, json.dumps(headlines), newest + 24 * 3600))
+                conn.execute("UPDATE trades SET status='DEFERRED_MARKET_CLOSED', notes=COALESCE(notes,'') || ' Fresh company-linked catalyst saved for a post-open Strategy recheck.' WHERE id=?", (trade_id,))
+                conn.commit()
+                conn.close()
+                signal_result['market_recheck'] = {
+                    'status': 'deferred_until_post_open',
+                    'reason': 'Fresh company-linked news was analyzed outside the regular session; Strategy will reassess after the configured opening buffer.',
+                    'expires_at': datetime.fromtimestamp(newest + 24 * 3600, timezone.utc).isoformat(),
+                }
         signal_result["trade_id"] = trade_id
         record_trade_event(
             trade_id, "research", "researcher", researcher_result["status"],
@@ -5220,7 +5444,7 @@ async def _place_analysis_candidate_demo_order_once(
     if not account.get("available") or not snapshot.get("available"):
         raise ValueError("Fresh account equity and positions are required at submission.")
     quote = await fetch_market_quote(symbol)
-    if not is_fresh_broker_quote(quote):
+    if not is_fresh_broker_quote(quote, max_age_seconds=ENTRY_MAX_QUOTE_AGE_SECONDS):
         validation = quote.get('quote_validation') or {}
         reason = validation.get('reason') if validation.get('code') not in {None, 'fresh'} else quote.get('reason')
         raise ValueError("Order not submitted: " + str(reason or 'A fresh executable broker bid/ask quote is required before submission.'))
@@ -5373,7 +5597,7 @@ async def _place_analysis_candidate_demo_order_once(
     if cash is None or float(cash) < required_margin + risk["estimated_costs"]:
         raise ValueError("Verified demo cash is insufficient for the freshly sized order.")
 
-    if not is_fresh_broker_quote(quote):
+    if not is_fresh_broker_quote(quote, max_age_seconds=ENTRY_MAX_QUOTE_AGE_SECONDS):
         if refresh_budget:
             record_trade_event(trade_id, 'execution', 'execution', 'completed', 'deferred',
                 'Quote expired during pre-order review; refreshing account, strategy, sizing and costs before any submission.',
@@ -5425,7 +5649,7 @@ async def _place_analysis_candidate_demo_order_once(
                        risk.get("decision_message") or "Fresh account, positions, quote, ATR, sizing, and stop checks passed.", risk)
     attempted_submission = False
     try:
-        if not is_fresh_broker_quote(quote):
+        if not is_fresh_broker_quote(quote, max_age_seconds=ENTRY_MAX_QUOTE_AGE_SECONDS):
             raise ValueError("The execution quote expired; the order was not sent.")
         attempted_submission = True
         order = await submit_broker_order({

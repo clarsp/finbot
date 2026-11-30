@@ -13,7 +13,8 @@ from urllib.request import Request, urlopen
 from market_instruments import sp500_index_supported
 from .etoro_sessions import execution_session, CALENDARS
 from .exchange_registry import discover_calendar, normalized_name
-from .quotes import assess_rate, read_rate_with_retries, MissingQuote
+from .quotes import (assess_rate, read_rate_with_retries, MissingQuote,
+                     DEFAULT_MAX_QUOTE_AGE_SECONDS, ENTRY_MAX_QUOTE_AGE_SECONDS)
 from .contracts import instrument_blockers
 from .etoro_symbols import search_symbol, select_instrument
 from .errors import BrokerAPIError as EtoroAPIError, BrokerPreflightError
@@ -159,17 +160,19 @@ class EtoroBrokerAdapter:
         items = payload.get("items") or payload.get("results") or payload.get("data") or []
         return select_instrument(symbol,items)
 
-    def resolve_instrument(self, symbol: str, *, verify_availability=True) -> Dict[str, Any]:
+    def resolve_instrument(self, symbol: str, *, verify_availability=True,
+                           max_quote_age_seconds=DEFAULT_MAX_QUOTE_AGE_SECONDS) -> Dict[str, Any]:
         instrument = self._find_instrument(symbol)
         normalized = self._normalize_instrument(symbol, instrument)
         if (normalized.get('supported_asset')
                 and normalized_name(normalized.get('exchange_name')) not in CALENDARS):
             normalized['exchange_calendar_resolution'] = discover_calendar(normalized, self._request_json)
         if verify_availability:
-            self._reconcile_exchange_flag(normalized)
+            self._reconcile_exchange_flag(normalized, max_quote_age_seconds=max_quote_age_seconds)
         return normalized
 
-    def _reconcile_exchange_flag(self, instrument, rate=None, *, raise_quote_errors=False):
+    def _reconcile_exchange_flag(self, instrument, rate=None, *, raise_quote_errors=False,
+                                 max_quote_age_seconds=DEFAULT_MAX_QUOTE_AGE_SECONDS):
         """Retain search metadata; reconcile conflicts using independent evidence.
 
         Eligibility describes account configuration, not the market clock. It
@@ -204,15 +207,15 @@ class EtoroBrokerAdapter:
             if eligibility.get('allowOpenPosition') is not True:
                 raise ValueError('Broker account does not explicitly permit opening this instrument.')
             rate_requested = rate is None
-            rate = rate if rate is not None else self.get_rate(instrument['instrument_id'])
+            rate = rate if rate is not None else self.get_rate(instrument['instrument_id'], max_age_seconds=max_quote_age_seconds)
             quote_time = _broker_time(rate.get('date') or rate.get('timestamp') or rate.get('lastUpdated'))
             bid, ask = _coerce_optional_float(rate.get('bid')), _coerce_optional_float(rate.get('ask'))
             evidence['quote'] = {'bid': bid, 'ask': ask, 'quote_at': quote_time, 'quote_type': rate.get('quoteType')}
-            evidence['quote_validation'] = rate.get('quote_validation') or assess_rate(rate)
+            evidence['quote_validation'] = rate.get('quote_validation') or assess_rate(rate, max_age_seconds=max_quote_age_seconds)
             if (bid is None or ask is None or bid <= 0 or ask < bid
                     or str(rate.get('quoteType', '')).lower() != 'realtime'
                     or not quote_time
-                    or not -5 <= (datetime.now(timezone.utc)-datetime.fromisoformat(quote_time)).total_seconds() <= 60):
+                    or not -5 <= (datetime.now(timezone.utc)-datetime.fromisoformat(quote_time)).total_seconds() <= max_quote_age_seconds):
                 raise ValueError(evidence['quote_validation']['reason'])
             # The session may have ended while the broker requests were pending.
             if not execution_session(instrument).get('is_regular_session'):
@@ -286,17 +289,18 @@ class EtoroBrokerAdapter:
                 return result
         raise MissingQuote(f"eToro did not return market data for instrument {instrument_id}.")
 
-    def get_rate(self, instrument_id: int) -> Dict[str, Any]:
-        return read_rate_with_retries(lambda: self._get_rate(instrument_id))
+    def get_rate(self, instrument_id: int, *, max_age_seconds=DEFAULT_MAX_QUOTE_AGE_SECONDS) -> Dict[str, Any]:
+        return read_rate_with_retries(lambda: self._get_rate(instrument_id), max_age_seconds=max_age_seconds)
 
-    def get_quote(self, symbol: str) -> Dict[str, Any]:
+    def get_quote(self, symbol: str, *, max_age_seconds=DEFAULT_MAX_QUOTE_AGE_SECONDS) -> Dict[str, Any]:
         observed_at = datetime.now(timezone.utc).isoformat()
         instrument = None
         try:
             instrument = self.resolve_instrument(symbol, verify_availability=False)
-            rate = self._reconcile_exchange_flag(instrument, raise_quote_errors=True)
+            rate = self._reconcile_exchange_flag(instrument, raise_quote_errors=True,
+                                                 max_quote_age_seconds=max_age_seconds)
             if rate is None:
-                rate = self.get_rate(instrument['instrument_id'])
+                rate = self.get_rate(instrument['instrument_id'], max_age_seconds=max_age_seconds)
             bid = _coerce_optional_float(rate.get('bid'))
             ask = _coerce_optional_float(rate.get('ask'))
             if bid is None or ask is None or bid <= 0 or ask < bid:
@@ -305,7 +309,7 @@ class EtoroBrokerAdapter:
                         'ticker': symbol, 'fetched_at': observed_at, 'instrument': instrument,
                         'status': validation['code'], 'reason': validation['reason'], 'quote_validation': validation}
             blockers = instrument_blockers(instrument)
-            validation = assess_rate(rate)
+            validation = assess_rate(rate, max_age_seconds=max_age_seconds)
             validation['attempts'] = (rate.get('quote_validation') or {}).get('attempts', [])
             validation['retries_used'] = (rate.get('quote_validation') or {}).get('retries_used', 0)
             if validation['code'] == 'stale_quote' and validation['retries_used'] == 2:
@@ -320,7 +324,7 @@ class EtoroBrokerAdapter:
                 blockers.append('Reconciled execution requires a realtime broker quote.')
             if quote_time:
                 age = (datetime.now(timezone.utc)-datetime.fromisoformat(quote_time)).total_seconds()
-                if age < -5 or age > 60:
+                if age < -5 or age > max_age_seconds:
                     blockers.append('Broker quote timestamp is stale or invalid.')
             delayed = 'delay' in str(rate.get('quoteType', '')).lower()
             if delayed:
@@ -354,7 +358,7 @@ class EtoroBrokerAdapter:
         if not math.isfinite(leverage) or leverage <= 0 or not leverage.is_integer():
             raise ValueError("eToro order leverage must be a positive whole number.")
         try:
-            resolved = self.resolve_instrument(symbol)
+            resolved = self.resolve_instrument(symbol, max_quote_age_seconds=ENTRY_MAX_QUOTE_AGE_SECONDS)
             instrument = resolved['instrument']
         except Exception as error:
             raise BrokerPreflightError("Order not submitted: instrument lookup failed: " + str(error)) from error

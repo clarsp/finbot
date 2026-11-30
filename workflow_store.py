@@ -200,7 +200,7 @@ def archive_analysis(conn, retention_days=3, now=None, archive_retention_days=7)
     archived = []
     conn.execute("BEGIN IMMEDIATE")
     rows = conn.execute("""SELECT * FROM trades WHERE created_at < ?
-        AND status IN ('ANALYSIS_ONLY','DEFERRED_CAPACITY','REJECTED_RESEARCH','REJECTED_STRATEGY','REJECTED_RISK','REJECTED_EXECUTION')
+        AND status IN ('ANALYSIS_ONLY','DEFERRED_CAPACITY','DEFERRED_MARKET_CLOSED','REJECTED_RESEARCH','REJECTED_STRATEGY','REJECTED_RISK','REJECTED_EXECUTION')
         AND broker_order_id IS NULL AND broker_position_id IS NULL AND order_reference IS NULL AND allocated_capital=0 AND quantity=0
         AND NOT EXISTS (SELECT 1 FROM analysis_restores r WHERE r.trade_id=trades.id AND r.restored_at >= ?)""", (cutoff, cutoff)).fetchall()
     for row in rows:

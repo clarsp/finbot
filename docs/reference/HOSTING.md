@@ -18,7 +18,9 @@ is retained; it no longer has a machine or volume.
   latest plus previous validated backup. Obtain future recovery downloads from
   Tigris. Never mount the bucket as the live SQLite filesystem.
 - **Automation:** demo trading enabled; 14 positions reconciled during handover.
-  Existing users, profiles, protections, shadow tracking and reporting data were retained.
+  Existing users, profiles, protections and reporting data were retained. The optional
+  counterfactual shadow experiment is now paused; its prior records are preserved but
+  no longer poll eToro.
   The tested research relevance/neutral-reuse and net reward/risk fixes are active.
 - **Power:** the existing `com.finbot.keepawake` service is running. Docker Desktop
   must remain running for the container to operate.

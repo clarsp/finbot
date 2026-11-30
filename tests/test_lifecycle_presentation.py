@@ -58,6 +58,7 @@ class BrokerStatusPresentationTests(unittest.TestCase):
     def test_preflight_failure_is_not_broker_rejection_or_pending(self):
         from lifecycle_presentation import lifecycle_status_label
         self.assertEqual(lifecycle_status_label({'status':'ANALYSIS_ONLY'}), 'Not submitted · execution blocked')
+        self.assertEqual(lifecycle_status_label({'status':'RESEARCH_UNAVAILABLE'}), 'Not submitted · research unavailable')
         self.assertEqual(lifecycle_status_label({'status':'DEFERRED_CAPACITY'}), 'Not submitted · capacity blocked')
         self.assertEqual(lifecycle_status_label({'status':'REJECTED_EXECUTION'}), 'Execution rejected')
         for evidence in ('broker_rejected', 'broker_confirmed_rejection'):

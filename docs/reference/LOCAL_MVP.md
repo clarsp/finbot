@@ -4,7 +4,7 @@ The objective is a **news-triggered, short-horizon analysis** of stock and ETF t
 
 ## Version 7: combined evidence and risk ownership
 
-The Researcher records its news-based view and evidence. The Strategist chooses LONG/SHORT/HOLD from combined market evidence. Completed post-news displacement has the greatest weight; fresh candle direction, intraday structure, VWAP, EMA and relative-volume direction combine with recent and short-term trends. Default direction score threshold is 1.5 with a 0.5 minimum margin; a recent-trend countertrade needs either post-news confirmation or at least two fresh market signal groups and a score of 2.0. These are explicit decision thresholds, not calibrated probabilities. Researcher bias contributes only 0.25 and cannot satisfy the market-evidence requirement. Nearby support/resistance lowers conviction in its opposing direction but is not an automatic veto. Decision evidence, component scores, groups and thresholds are saved on each analysis. Relevant neutral or low-confidence Researcher output can proceed; clearly irrelevant or unavailable research cannot. Risk Manager assesses only the Strategist's chosen side: structure, breakout confirmation, protection, positive estimated net payoff after costs, portfolio fit, and permitted leverage. Risk does not reverse direction. A 0 minimum reward/risk default removes that ratio as a per-trade veto; positive net target, loss budgets, broker eligibility and portfolio limits remain hard checks. Execution preflight is not submission; fresh strategy, quote, account, and risk checks run again at submission.
+The Researcher records its news-based view and evidence. The Strategist chooses LONG/SHORT/HOLD from combined market evidence. Completed post-news displacement has the greatest weight; fresh candle direction, intraday structure, VWAP, EMA and relative-volume direction combine with recent and short-term trends. Default direction score threshold is 1.5 with a 0.5 minimum margin; a recent-trend countertrade requires an identifiable measured post-news reaction and score of 2.0. Multiple fresh market groups can strengthen that confirmation but cannot replace it. These are explicit decision thresholds, not calibrated probabilities. Researcher bias contributes only 0.25 and cannot satisfy the market-evidence requirement. Nearby support/resistance lowers conviction in its opposing direction but is not an automatic veto. Decision evidence, component scores, groups and thresholds are saved on each analysis. Relevant neutral or low-confidence Researcher output can proceed; clearly irrelevant or unavailable research cannot. Risk Manager assesses only the Strategist's chosen side: structure, breakout confirmation, protection, positive estimated net payoff after costs, portfolio fit, and permitted leverage. Risk does not reverse direction. A 0 minimum reward/risk default removes that ratio as a per-trade veto; positive net target, loss budgets, broker eligibility and portfolio limits remain hard checks. Execution preflight is not submission; fresh strategy, quote, account, and risk checks run again at submission.
 
 **Evaluation criteria:** measure positive-trade rate alongside aggregate broker-reported net P&L, average win/loss, drawdown, and holding time. Segment by Strategist direction, Researcher bias, market-reaction direction, catalyst type and strategy framework. The 48-hour value schedules reassessment; it is not an automatic exit. A per-trade reward/risk ratio is recorded as context, not treated as a forecast or substitute for those outcomes.
 
@@ -33,6 +33,19 @@ The underlying exchange state and eToro state are stored separately. An availabl
 ## Two-direction strategies
 
 **News-triggered market reaction:** bullish/bearish research records a general view, not an entry direction. Strategist uses completed post-news price movement and follow-through, then fresh intraday evidence when the post-news sample is unavailable. The same measured market evidence can select a direction opposite the Researcher. Researcher confidence is not interpreted as a probability of trade success and is not a direction gate. A trade opposing the recent multi-session price direction requires fresh post-news displacement and follow-through and receives reduced risk allocation. SMA5/SMA14 and longer trend remain recorded context; they do not independently override fresh market reaction. If evidence is stale, mixed or unavailable, Strategist holds.
+
+After-hours or pre-market Strategy holds with a current, explicitly company-linked
+headline are saved as `DEFERRED_MARKET_CLOSED`. The existing research worker
+rechecks them after the instrument's regular session has opened and the configured
+opening buffer has elapsed (15 minutes by default). The recheck uses fresh market
+and volume evidence, retains the original catalyst, and creates a linked lifecycle;
+it does not submit based on the prior analysis. Deferred items expire 24 hours
+after the latest directly matched headline. Repeated closed-session cycles leave
+the queued candidate dormant. Ambiguous ticker words do not qualify as direct
+company evidence, and only directly matched headlines can anchor post-news
+reaction timing. News-driven countertrend entries additionally require an
+available measured post-news reaction; technical groups can strengthen that
+reaction but cannot substitute for it.
 
 Directional entries use a stop 2×ATR14 from entry and a target 1.5 times that stop distance by default. LONG stop/target are below/above entry; SHORT stop/target are above/below entry. After the actual fill is reported, these offsets are applied to the fill and broker protection is updated when necessary. A PATCH acknowledgment is not confirmation that the levels changed.
 
@@ -198,33 +211,21 @@ An additional minimum dollar-profit floor remains undecided. Existing
 entry cost/reward/risk gates and positive-profit requirements for discretionary
 target reductions are unchanged while that policy is discussed.
 
-## Prospective shadow exit tracking
+## Archived counterfactual exit experiment
 
-Risk Manager freezes an optional shadow plan only at the shared final submission
-boundary, after normal research, strategy, account, cost and risk checks. Broker
-reconciliation starts comparisons only once a new directional fill has confirmed
-price, units and opening time. Previously opened positions and conditional mean
-reversion are not retrospectively enrolled.
+This experiment is **paused**. It compared a production exit plan with simulated
+ATR stop/target variants after verified fills, including after the real position
+closed. It sent no orders, changed no protection, and its sampled outcomes were
+not realized returns. The result set did not provide a clear operator report or
+an actionable decision, so it is not part of normal Position Manager work.
 
-Defaults compare the production price/time exit baseline with 2-ATR and 3-ATR
-stops paired with 1-ATR and 2-ATR targets. Each uses the production holding limit
-plus 168/336 calendar hours. Alternative targets retain the earlier nearest-level cap using saved entry-time
-daily, weekly and monthly structure, including the 1 ATR shadow; wider stops reduce simulated quantity to preserve
-initial stop risk without exceeding the approved/fill quantity. Alternative net
-reward/risk eligibility is shown, not used to bypass the real entry gates.
-
-The Position Manager maintenance loop observes eToro bid for LONG and ask for
-SHORT, including after the actual position closes. Rows persist in SQLite and
-resume after restart. No additional orders or protection changes are sent by the
-shadow observer. The baseline freezes initial price/time rules; later thesis
-invalidation, manual actions and actual broker fills are not replayed.
-
-The Shadow comparison view and lifecycle details show ATR14, requested multiples,
-uncapped ATR prices, structure-capped prices, estimated outcomes, observation gaps
-and paired completed results. Sampled quote crossings do not prove first touches
-or executable fills. Gaps over 120 seconds and late horizon exits remain visible.
-Spread is already included in executable quotes; other costs and financing are
-estimates, with missing broker opening costs explicitly identified.
+No new plans are created and the worker makes no eToro quote requests for this
+experiment. Unfinished rows are marked `DISABLED` and retained with their last
+observation and disable reason; completed rows remain historical evidence. The
+**Archived exit experiment** view labels these rows as counterfactual and not
+positions awaiting resolution. Any future restart requires a defined research
+question, a bounded cohort and a user-visible summary that can inform a policy
+decision.
 
 Directional initial target distance is now explicitly bounded by Risk Manager's
 `max_target_atr_multiple` (default 3). Its formula is
@@ -253,15 +254,15 @@ The normal maintenance workflow persists close/protection intent and recovery st
 
 ## Six-role architecture — 18 October 2026
 
-Researcher → Strategist → Risk Manager → Execution is the entry path. Execution performs final checks, durable submission and broker acknowledgment. **Position Manager** owns fill confirmation, held-position monitoring, protection, reconciliation, controlled recovery, exits and quote-observed shadow tracking. It uses the existing renewable account lease, adapter and persisted action state; it does not create a second scheduler or repeat orders during migration.
+Researcher → Strategist → Risk Manager → Execution is the entry path. Execution performs final checks, durable submission and broker acknowledgment. **Position Manager** owns fill confirmation, active-position monitoring, protection, reconciliation, controlled recovery and exits. It uses the existing renewable account lease, adapter and persisted action state; it does not create a second scheduler or repeat orders during migration.
 
 Existing broker-linked active positions are adopted idempotently into `position_management`. Their policies, stop/target levels, holding limits, historical event authors and pending broker-action IDs, attempts and next-check times are preserved. New verified fills receive ownership metadata automatically. Historical trades remain available to analysis; shadow plans are never fabricated retrospectively.
 
-**Performance Analyst** is an advisory, deterministic evidence-review agent. The worker checks locally every 15 minutes and saves one immutable review of the previous completed Stockholm calendar day and previous completed Monday–Monday week. On first start/resume it reviews the latest completed periods; cumulative broker-confirmed results include earlier history. Frozen reviews record available evidence; late broker history is reflected in later reports. It adds no broker/LLM polling and cannot change rules or submit orders.
+**Performance Analyst** is an advisory, deterministic evidence-review agent. The worker checks locally every 15 minutes and saves one immutable review of the previous completed Stockholm calendar day and previous completed Monday–Monday week. On first start/resume it reviews the latest completed periods; cumulative broker-confirmed results include earlier history. Frozen reviews record available evidence; late broker history is reflected in later reports. It adds no broker/LLM polling and cannot change rules or submit orders. Archived counterfactual exit records are explicitly exploratory and are not realized outcomes.
 
 Reports distinguish broker-reported realized net P/L from current entry exposure, count each broker position once, exclude unknown net P/L and show fees without subtracting them twice. Results are grouped by direction, symbol and captured-policy fingerprint; legacy attribution remains incomplete. Same-trade/same-horizon completed shadow pairs use estimated net costs and disclose observation gaps. The default 20-closure review threshold is a minimum reporting guard, not statistical proof of profitability. Recommendations stay advisory.
 
-Dashboards expose six agent roles, a five-role per-trade overview (Performance Analyst is portfolio-level), optional expanded Position Manager stages, a Position management view and a Performance reviews view. Existing trade details retain full historical events.
+Dashboards expose six agent roles, a five-role per-trade overview (Performance Analyst is portfolio-level), optional expanded Position Manager stages, a Position management view and a Performance reviews view. Position Manager configuration audits cover active broker-linked positions only; findings on closed trades remain historical audit evidence and are not presented as work to resolve. Existing trade details retain full historical events.
 
 ## Weekend scheduler pacing — 18 October 2026
 
@@ -275,7 +276,7 @@ News-attempt times and research claims persist across restarts. The scheduler re
 
 ## Consolidated review tools — 18 October 2026
 
-Position Manager now owns configuration audits. The old Overwatcher implementation is a compatibility helper (`TradeConfigurationAuditor`), not a seventh registered agent. A local audit runs at most once per 24 hours during successful maintenance, with an on-demand control under Position management. Its explicit scope is the latest 50 eligible trades. Reports persist in SQLite; existing JSONL audit files remain viewable under Legacy configuration audit reports. These checks do not query the broker or modify positions.
+Position Manager owns configuration audits. The old Overwatcher implementation is a compatibility helper (`TradeConfigurationAuditor`), not a seventh registered agent. A local audit runs at most once per 24 hours during successful maintenance, with an on-demand control under Position management. Its current scope is the latest 50 active broker-linked positions; closed-trade audit records are historical only. Reports persist in SQLite; existing JSONL audit files remain viewable under Legacy configuration audit reports. These checks do not query the broker or modify positions.
 
 Performance Analyst owns on-demand historical path analysis and the batch tool formerly on Trade lifecycles. Performance reviews → Historical path analysis provides access to requests, saved analyses and the historical path chart. Individual trades retain an Analyze historical path shortcut. New records retain their reference prices/timestamp and distinguish broker-position references, simulated references and unexecuted counterfactuals. They do not confirm fills or represent realized returns.
 
@@ -309,7 +310,7 @@ For demo entries only, an otherwise active, currently tradable supported
 instrument with a false search flag can now be verified independently: a
 mapped `exchange_calendars` regular session (including holidays, early closes
 and lunch breaks), matching demo-account eligibility with `allowOpenPosition=true`,
-and valid realtime bid/ask carrying a broker timestamp no older than 60 seconds
+and valid realtime bid/ask carrying a broker timestamp no older than 90 seconds
 and no more than five seconds in the future. All three checks are required.
 Unknown calendars, unavailable/ambiguous eligibility, inactive/delisted assets,
 stale/undated/delayed quotes and direction restrictions retain execution blocks.
@@ -389,7 +390,7 @@ Measured reactions require two completed post-event 5-minute bars and the last
 completed bar must be no more than 15 minutes old.
 
 eToro quote acquisition uses the broker's timestamp and realtime type. A stale
-quote (>60s) gets two further data reads, after 2s and 5s; each acquisition has
+new-entry quote (>90s; >60s for existing-position management) gets two further data reads, after 2s and 5s; each acquisition has
 one shared budget across quote and exchange-availability checks. Missing quote,
 invalid prices, missing timestamp, future timestamp, delayed/unknown type,
 request failure and rate-limit failure have separate codes; none trigger stale

@@ -26,6 +26,7 @@ from brokers.etoro import EtoroBrokerAdapter
 from brokers.errors import BrokerAPIError as EtoroAPIError
 from brokers.contracts import BrokerAdapter
 from brokers.factory import create_broker_adapter
+from brokers.quotes import ENTRY_MAX_QUOTE_AGE_SECONDS
 from brokers.parsing import (_broker_identifier, _broker_time, _coerce_money, _coerce_optional_float,
                              _etoro_instrument_id, _first_numeric_by_keys, _redact_etoro_log_value, _normalize_portfolio_balance)
 
@@ -459,7 +460,7 @@ def _fetch_market_trends(ticker: str) -> Dict[str, Any]:
 def _fetch_market_quote(ticker: str) -> Dict[str, Any]:
     settings = IntegrationSettings.from_environment()
     if settings.broker_provider != "dummy":
-        return create_broker_adapter(settings).get_quote(ticker.upper())
+        return create_broker_adapter(settings).get_quote(ticker.upper(), max_age_seconds=ENTRY_MAX_QUOTE_AGE_SECONDS)
 
     yahoo_symbol = reference_symbol(ticker)
     fetched_at = datetime.now(timezone.utc).isoformat()
@@ -959,7 +960,7 @@ class OpenAIResearchAdapter:
             api_key=self.settings.openai_api_key,
             base_url=self.settings.openai_base_url,
             timeout=45.0,
-            max_retries=1,
+            max_retries=0,
         ) as client:
             raw_response = await client.chat.completions.with_raw_response.create(
                 model=self.settings.openai_model,

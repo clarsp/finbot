@@ -18,6 +18,7 @@ class ShadowTests(unittest.TestCase):
         shadow.ensure_schema(self.conn)
         self.now=datetime(2026,10,17,10,tzinfo=timezone.utc)
         self.rules=copy.deepcopy(app.DEFAULT_AGENT_RULES['risk_manager'])
+        self.rules['shadow_tracking_enabled']=True
         self.rules['minimum_reward_risk']=1.0  # Freeze the historical 1R policy in this fixture.
         self.policy=dict(framework='DIRECTIONAL_NEWS',atr14=2,stop_offset=-4,target_offset=6,
             target_selection={},holding_hours=48,requested_entry=100,

@@ -35,6 +35,17 @@ Secrets belong in the hosting provider's secret store or an uncommitted `.env.co
 
 The research schedule, suspension time and AI-enabled switch are persisted in SQLite and managed under **Research Actions** and **AI research settings**.
 
+The news cycle stops issuing OpenAI research requests for the rest of that cycle
+after the first rate-limit response. The affected and remaining candidates are
+recorded as research-unavailable, with safe HTTP status, provider error code,
+request ID and rate-limit headers when supplied. This prevents a single 429
+from causing a request for every candidate; it cannot restore exhausted provider
+quota. Related Yahoo tickers are considered only when they also appear as a
+primary ticker in the current discovery batch.
+The dashboard displays the latest OpenAI research error and provider code until
+a successful OpenAI response is recorded. Reloading refreshes the display only;
+the worker retries on its normal schedule.
+
 ## eToro
 
 | Setting | Default | Purpose |

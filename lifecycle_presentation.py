@@ -44,8 +44,12 @@ def lifecycle_status_label(trade):
         return 'Broker close pending'
     if status == 'ANALYSIS_ONLY':
         return 'Not submitted · execution blocked'
+    if status == 'RESEARCH_UNAVAILABLE':
+        return 'Not submitted · research unavailable'
     if status == 'DEFERRED_CAPACITY':
         return 'Not submitted · capacity blocked'
+    if status == 'DEFERRED_MARKET_CLOSED':
+        return 'Not submitted · awaiting post-open review'
     return status.replace('_', ' ').capitalize()
 
 

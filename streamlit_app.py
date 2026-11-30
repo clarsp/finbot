@@ -45,6 +45,7 @@ if (
     or not hasattr(backend_module, "validate_trade_outcome")
     or not hasattr(backend_module, "get_company_analytics")
     or not hasattr(backend_module, "get_latest_research_cycle_status")
+    or not hasattr(backend_module, "get_latest_openai_research_failure")
     or not hasattr(backend_module, "get_etoro_api_debug_logging")
     or not hasattr(backend_module, "set_etoro_api_debug_logging")
         or not hasattr(backend_module, "run_strategy_evaluation")
@@ -764,7 +765,7 @@ def render_storage_backup():
 
 def render_position_management():
     st.subheader('Position Manager')
-    st.caption('Post-submission ownership: fill confirmation, protection, reconciliation, recovery, exits and shadow observation. Existing positions retain their saved stops, targets and holding rules.')
+    st.caption('Post-submission ownership for active broker positions: fill confirmation, protection, reconciliation, recovery and exits. Closed trade history is not an action queue.')
     rows=backend_module.get_managed_positions()
     if rows:
         frame=pd.DataFrame(rows)
@@ -778,19 +779,28 @@ def render_position_management():
     render_broker_recovery()
     st.divider()
     st.subheader('Configuration audit')
-    st.caption('Position Manager checks the latest 50 eligible positions against saved configuration. A local audit runs daily; these checks do not submit orders or replace broker reconciliation.')
+    st.caption('Position Manager checks active broker-linked positions against their saved entry configuration. Closed trades are excluded because they cannot be changed here; historical audit records remain available below.')
     if st.button('Run configuration audit',key='position_manager_configuration_audit',disabled=not account_controls_allowed()):
         backend_module.PositionManagerAgent().audit_configuration()
         st.rerun()
     audits=backend_module.get_configuration_audits()
-    if audits:
-        selected=st.selectbox('Configuration audit report',range(len(audits)),format_func=lambda i:format_local_timestamp(audits[i]['created_at']),key='position_manager_audit_report')
-        audit=audits[selected]['evidence']
-        st.caption(f"{audit['total_trades_audited']} checked · {audit['trades_with_issues']} with issues · latest 50 eligible trades")
+    active_audits=[a for a in audits if a.get('evidence',{}).get('scope')=='latest_50_active_broker_positions']
+    if active_audits:
+        selected=st.selectbox('Active position audit',range(len(active_audits)),format_func=lambda i:format_local_timestamp(active_audits[i]['created_at']),key='position_manager_audit_report')
+        audit=active_audits[selected]['evidence']
+        st.caption(f"{audit['total_trades_audited']} active broker-linked positions checked · {audit['trades_with_issues']} with actionable issues")
         st.dataframe([{'Trade':r['trade_id'],'Symbol':r.get('ticker'),'Status':r['status'],'Issues':' · '.join(r['issues']) or 'None'} for r in audit['results']],hide_index=True,width='stretch')
-        with st.expander('Recorded configuration checks'):st.json(audit)
-    else:st.caption('No configuration audit saved yet.')
-    with st.expander('Legacy configuration audit reports'):
+        with st.expander('Recorded active-position checks'):st.json(audit)
+    else:st.info('No active broker-linked positions are awaiting a configuration review.')
+    with st.expander('Historical configuration audits · closed trades may be listed for reference only'):
+        historical_audits=[a for a in audits if a not in active_audits]
+        if historical_audits:
+            selected=st.selectbox('Historical audit report',range(len(historical_audits)),format_func=lambda i:format_local_timestamp(historical_audits[i]['created_at']),key='position_manager_historical_audit_report')
+            audit=historical_audits[selected]['evidence']
+            st.caption(f"Historical snapshot · {audit.get('total_trades_audited',0)} trades checked · findings do not request changes to closed trades")
+            st.dataframe([{'Trade':r['trade_id'],'Symbol':r.get('ticker'),'Status':r['status'],'Issues':' · '.join(r['issues']) or 'None'} for r in audit.get('results',[])],hide_index=True,width='stretch')
+        else:st.caption('No historical audit records.')
+    with st.expander('Legacy configuration audit files'):
         render_legacy_configuration_audits()
 
 
@@ -2652,6 +2662,7 @@ def render_dashboard_lifecycle_panel(trades: list[Dict[str, Any]]) -> None:
 
 
 def render_summary(summary: Dict[str, Any]) -> None:
+    render_openai_research_failure()
     render_broker_recovery(compact=True)
     render_performance_reviews(compact=True)
     with st.container(key="dashboard_figures_band"):
@@ -2664,6 +2675,41 @@ def render_summary(summary: Dict[str, Any]) -> None:
                 render_agent_cards(summary["agents"])
         with openai_col:
             render_openai_usage()
+
+
+def render_openai_research_failure() -> None:
+    failure = backend_module.get_latest_openai_research_failure()
+    if not failure:
+        return
+
+    status_code = failure.get("status_code")
+    try:
+        status_label = f"HTTP {int(status_code)}" if status_code is not None else "request error"
+    except (TypeError, ValueError):
+        status_label = "request error"
+    diagnostic = failure.get("error_code") or failure.get("error_type")
+
+    st.error(f"OpenAI Researcher request failed ({status_label}). New research could not be analyzed.")
+    if diagnostic or failure.get("request_id"):
+        details = []
+        if diagnostic:
+            details.append(f"Provider diagnostic: {diagnostic}")
+        if failure.get("request_id"):
+            details.append(f"Request ID: {failure['request_id']}")
+        st.code("\n".join(details))
+    st.caption(
+        f"Last detected {format_local_timestamp(failure.get('created_at'))}. "
+        "The worker retries on its normal schedule; reloading refreshes the display only. "
+        "A successful OpenAI research response will clear this alert."
+    )
+    if st.button(
+        "Reload dashboard",
+        key="reload_openai_research_status",
+        help="Refreshes dashboard data only. It does not start a Researcher API request.",
+        on_click=refresh_dashboard_end_time,
+    ):
+        clear_dashboard_caches()
+        st.rerun()
 
 
 def render_graphs(summary: Dict[str, Any]) -> None:
@@ -2755,7 +2801,7 @@ def render_shadow_table(rows):
     columns = ['trade_id','symbol','variant','horizon_hours','status','side','entry','units','atr14',
         'stop_atr_multiple','target_selection_mode','requested_target_atr_multiple','effective_target_atr_multiple',
         'atr_target','target','stop','would_pass_net_reward_risk','estimated_net_reward_risk',
-        'last_price','last_observed_at','observation_count','gap_count','max_gap_seconds',
+        'last_price','last_observed_at','tracking_disabled_at','observation_count','gap_count','max_gap_seconds',
         'exit_at','exit_price','gross_pnl','estimated_costs','estimated_net_pnl','deadline_lateness_seconds']
     df = pd.DataFrame(rows).reindex(columns=columns)
     st.dataframe(df, hide_index=True, width='stretch')
@@ -2763,14 +2809,14 @@ def render_shadow_table(rows):
 
 
 def render_shadow_dashboard():
-    st.subheader("Shadow exit comparison")
+    st.subheader("Archived counterfactual exit experiment")
     rules = backend_module.get_agent_rules()['risk_manager']
-    st.caption(f"Risk Manager shadow tracking: {'enabled' if rules['shadow_tracking_enabled'] else 'disabled for new plans'} · stops {rules['shadow_stop_atr_multiples']} ATR · targets {rules['shadow_target_atr_multiples']} ATR · horizons: production limit plus {rules['shadow_horizons_hours']} hours.")
-    st.write("Each approved directional fill creates a production baseline and alternative exits using the same entry-time evidence. Wider stops reduce simulated units to preserve planned stop risk. Alternative targets retain the earlier nearest-level cap, including the 1 ATR shadow; production uses its saved target-selection rule. These comparisons send no orders and do not change actual protection. The production baseline freezes initial price/time exits; later thesis invalidation and manual closures are not replayed. Conditional mean reversion is excluded.")
+    st.info("This experiment is paused. It compared alternative exit settings after verified fills, but it did not manage real positions or produce a clear operator report. No new scenarios are being created and no eToro quotes are requested for it. Previously recorded results are retained below as historical counterfactual evidence.")
     rows = backend_module.get_shadow_exits()
     if not rows:
-        st.info("Waiting for the next approved directional order and verified broker fill. Earlier positions are not retroactively enrolled.")
+        st.caption("No historical counterfactual records are available.")
         return
+    st.caption(f"Archived sample: {len({r['trade_id'] for r in rows})} historical trades · {sum(r['status']=='DISABLED' for r in rows)} unfinished scenarios frozen · {sum(r['status'] not in {'ACTIVE','DISABLED','SKIPPED_INVALID_LEVELS'} for r in rows)} completed observations. These rows are not positions awaiting resolution.")
     df = render_shadow_table(rows)
     st.download_button('Download shadow observations (CSV)', df.to_csv(index=False), 'shadow-exits.csv', 'text/csv')
     baseline = {(r['trade_id'],r['horizon_hours']):r for r in rows if r['variant']=='production'}
@@ -2952,7 +2998,7 @@ def render_how_it_works() -> None:
             ("2 · Strategist", "Combines company-specific news, OpenAI findings, fundamentals, SMA trend, ATR and measured post-news movement. It selects directional news, conditional mean reversion, or rejection. Missing optional data is recorded rather than disguised as rejection."),
             ("3 · Risk Manager", "Verifies account equity, all broker positions, aggregate stop and stressed-gap risk, exposure, fresh eToro bid/ask, ATR protection, costs, quantity and the configured unit/spend limits."),
             ("4 · Execution", "Rechecks the approved candidate, saves submission intent and submits the demo order. Broker acknowledgment hands off to Position Manager for fill confirmation."),
-            ("5 · Position Manager", "Confirms fills; monitors held positions, protection, broker reconciliation, controlled recovery, exits and shadow observations. Existing positions retain their saved trade policies."),
+            ("5 · Position Manager", "Confirms fills; monitors active positions, protection, broker reconciliation, controlled recovery and exits. Closed trades are retained as history, not operator work."),
             ("6 · Performance Analyst", "Reviews completed-day and completed-week broker outcomes, execution health and shadow evidence. Reports recommendations without changing rules or submitting orders."),
         )
         columns = st.columns(4)
@@ -3487,6 +3533,7 @@ def refresh_stale_backend_import() -> None:
         and hasattr(backend_module, "get_user_profile")
         and hasattr(backend_module, "change_user_password")
         and hasattr(backend_module, "get_latest_research_cycle_status")
+        and hasattr(backend_module, "get_latest_openai_research_failure")
     ):
         return
     integrations_module = importlib.import_module("integrations")
@@ -3623,7 +3670,7 @@ def _main_authenticated() -> None:
     backend_module.access.require_profile('viewer')
     if not account_controls_allowed():
         st.caption('Viewer access: shared research, positions and reports are read-only.')
-        choice=st.segmented_control('View',['Dashboard','Trade lifecycles','Position management','Closed trades','Performance reviews','Research','Companies','Shadow comparison','Profile','How it works'],default='Dashboard',key='viewer_navigation')
+        choice=st.segmented_control('View',['Dashboard','Trade lifecycles','Position management','Closed trades','Performance reviews','Research','Companies','Archived exit experiment','Profile','How it works'],default='Dashboard',key='viewer_navigation')
         if choice=='Profile':render_profile_page(username);return
         summary=get_ui_dashboard_summary(str(backend_module.DB_PATH))
         if choice=='Trade lifecycles':render_trade_search(summary['trades'])
@@ -3632,7 +3679,7 @@ def _main_authenticated() -> None:
         elif choice=='Performance reviews':render_performance_reviews()
         elif choice=='Research':render_research_headlines(summary)
         elif choice=='Companies':render_companies_dashboard()
-        elif choice=='Shadow comparison':render_shadow_dashboard()
+        elif choice=='Archived exit experiment':render_shadow_dashboard()
         elif choice=='How it works':render_how_it_works()
         else:render_summary(summary);render_graphs(summary)
         return
@@ -4122,7 +4169,7 @@ def _main_authenticated() -> None:
     with navigation_col:
         selected_view = st.segmented_control(
             "Main navigation",
-            ["Dashboard", "Trade lifecycles", "Shadow comparison", "Position management", "Closed trades", "Performance reviews", "Research", "Companies", "Profile", "How it works"],
+            ["Dashboard", "Trade lifecycles", "Archived exit experiment", "Position management", "Closed trades", "Performance reviews", "Research", "Companies", "Profile", "How it works"],
             default="Dashboard",
             label_visibility="collapsed",
             key="main_navigation",
@@ -4317,7 +4364,7 @@ def _main_authenticated() -> None:
         render_trade_search(summary["trades"])
     elif selected_view == "Research":
         render_research_headlines(summary)
-    elif selected_view == "Shadow comparison":
+    elif selected_view == "Archived exit experiment":
         render_shadow_dashboard()
     elif selected_view == "Position management":
         render_position_management()

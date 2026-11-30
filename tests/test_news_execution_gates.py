@@ -56,6 +56,14 @@ class NewsExecutionGateRegressionTests(unittest.TestCase):
         self.assertEqual(list(grouped),['ACME','OTHER'])
         self.assertEqual(len(grouped['ACME']),2)
         self.assertEqual(len(grouped['OTHER']),3)
+        related = next(item for item in grouped['OTHER'] if item['candidate_source_ticker'] == 'ACME')
+        self.assertEqual(related['ticker_association'], 'related_ticker')
+
+    def test_related_ticker_must_also_be_a_primary_news_symbol_in_the_batch(self):
+        grouped = makemoney.group_news_candidates([
+            {'ticker': 'AAPL', 'title': 'Apple news', 'related_tickers': ['GOOGN', 'STM']},
+        ])
+        self.assertEqual(list(grouped), ['AAPL'])
 
     def test_quote_freshness_uses_check_time_not_cycle_start(self):
         checked_at = makemoney.datetime(2026, 10, 13, 3, 26, 32, tzinfo=makemoney.timezone.utc)
@@ -89,6 +97,10 @@ class NewsExecutionGateRegressionTests(unittest.TestCase):
             risk_result=accepted, execution_result=accepted,
         ), "REJECTED_RESEARCH")
         self.assertEqual(makemoney.news_candidate_lifecycle_status(
+            research_decision="unavailable", strategy_result=accepted,
+            risk_result=accepted, execution_result=accepted,
+        ), "RESEARCH_UNAVAILABLE")
+        self.assertEqual(makemoney.news_candidate_lifecycle_status(
             research_decision="accepted", strategy_result={"decision": "rejected"},
             risk_result={"decision": "skipped"}, execution_result={"decision": "skipped"},
         ), "REJECTED_STRATEGY")
@@ -118,19 +130,29 @@ class NewsExecutionGateRegressionTests(unittest.TestCase):
             );
             INSERT INTO trades (id,symbol,company_name,status,signal_provider) VALUES
                 (154, 'AVGO', 'Broadcom', 'ANALYSIS_ONLY',
-                 'Yahoo Finance News + OpenAI research');
+                 'Yahoo Finance News + OpenAI research'),
+                (155, 'NVDA', 'NVIDIA', 'ANALYSIS_ONLY',
+                 'Yahoo Finance headlines + company financials + market context + OpenAI research');
             INSERT INTO trade_events VALUES
                 (1, 154, '2026-10-13 04:56:43', 'research', 'researcher', 'completed', 'accepted', '', '{}'),
                 (2, 154, '2026-10-13 04:56:43', 'strategy', 'strategist', 'completed', 'accepted', '', '{}'),
                 (3, 154, '2026-10-13 04:56:43', 'risk', 'risk_manager', 'completed', 'accepted', '', '{"execution_reasons":["Open position limit reached (7/5)."]}'),
-                (4, 154, '2026-10-13 04:56:43', 'execution', 'execution', 'completed', 'pending', '', '{"decision":"pending","reasons":["Open position limit reached (7/5)."]}');
+                (4, 154, '2026-10-13 04:56:43', 'execution', 'execution', 'completed', 'pending', '', '{"decision":"pending","reasons":["Open position limit reached (7/5)."]}'),
+                (5, 155, '2026-10-13 04:56:43', 'research', 'researcher', 'unavailable', 'unavailable', '', '{"status":"unavailable"}'),
+                (6, 155, '2026-10-13 04:56:43', 'strategy', 'strategist', 'completed', 'accepted', '', '{}'),
+                (7, 155, '2026-10-13 04:56:43', 'risk', 'risk_manager', 'completed', 'accepted', '', '{}'),
+                (8, 155, '2026-10-13 04:56:43', 'execution', 'execution', 'completed', 'pending', '', '{"decision":"pending","reasons":[]}');
         """)
         with patch.object(makemoney, "get_connection", return_value=connection):
-            trade = makemoney.get_trade_history()[0]
+            history = makemoney.get_trade_history()
 
+        trade = next(item for item in history if item["id"] == 154)
         self.assertEqual(trade["status"], "DEFERRED_CAPACITY")
         self.assertEqual(trade["stored_status"], "ANALYSIS_ONLY")
         self.assertTrue(trade["status_inferred_from_events"])
+        unavailable = next(item for item in history if item["id"] == 155)
+        self.assertEqual(unavailable["status"], "RESEARCH_UNAVAILABLE")
+        self.assertTrue(unavailable["status_inferred_from_events"])
 
     def test_reconciliation_instrument_id_is_read_from_saved_strategy_context(self):
         connection = sqlite3.connect(":memory:")

@@ -35,7 +35,7 @@ def validate_rules(rules):
 
 
 def build_plan(rules, risk, policy, instrument_id):
-    if not rules.get('shadow_tracking_enabled', True) or not risk.get('execution_ready') or risk.get('decision') != 'accepted':
+    if not rules.get('shadow_tracking_enabled', False) or not risk.get('execution_ready') or risk.get('decision') != 'accepted':
         return None
     if policy['framework'] not in {'DIRECTIONAL_NEWS', 'NEWS_BREAKOUT_CONTINUATION', 'RECENT_TREND_CONTINUATION'}:
         return None
@@ -110,6 +110,20 @@ def initialize(conn, trade, position, now=None):
             created += conn.execute('INSERT OR IGNORE INTO shadow_exits VALUES (?,?,?,?,?,?,?)',
                 (trade['id'], variant, hours, 'ACTIVE' if valid else 'SKIPPED_INVALID_LEVELS', plan['instrument_id'], trade['side'], json.dumps(data))).rowcount
     return created
+
+
+def disable_active(conn, now=None, reason='Counterfactual exit tracking paused by operator.'):
+    """Freeze the unfinished experiment rows without deleting their evidence."""
+    now = now or datetime.now(timezone.utc)
+    rows = conn.execute("SELECT trade_id,variant,horizon_hours,payload FROM shadow_exits WHERE status='ACTIVE'").fetchall()
+    for row in rows:
+        trade_id, variant, horizon_hours, payload = row[0], row[1], row[2], row[3]
+        data = json.loads(payload)
+        data['tracking_disabled_at'] = now.isoformat()
+        data['tracking_disabled_reason'] = reason
+        conn.execute("UPDATE shadow_exits SET status='DISABLED',payload=? WHERE trade_id=? AND variant=? AND horizon_hours=?",
+                     (json.dumps(data), trade_id, variant, horizon_hours))
+    return len(rows)
 
 
 def observe(conn, instrument_id, rate, now=None):

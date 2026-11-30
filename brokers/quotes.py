@@ -4,12 +4,15 @@ import time
 
 from .parsing import _broker_time, _coerce_optional_float
 
+DEFAULT_MAX_QUOTE_AGE_SECONDS = 60
+ENTRY_MAX_QUOTE_AGE_SECONDS = 90
+
 
 class MissingQuote(ValueError):
     pass
 
 
-def assess_rate(rate, now=None):
+def assess_rate(rate, now=None, max_age_seconds=DEFAULT_MAX_QUOTE_AGE_SECONDS):
     now = now or datetime.now(timezone.utc)
     bid, ask = _coerce_optional_float(rate.get('bid')), _coerce_optional_float(rate.get('ask'))
     stamp = _broker_time(rate.get('date') or rate.get('timestamp') or rate.get('lastUpdated'))
@@ -25,15 +28,15 @@ def assess_rate(rate, now=None):
         code, reason = 'clock_skew', 'Broker quote timestamp is in the future.'
     elif 'delay' in str(rate.get('quoteType', '')).lower():
         code, reason = 'delayed_quote', 'Broker identifies the quote as delayed.'
-    elif age > 60:
-        code, reason = 'stale_quote', f'Quote received, but {age:.1f} seconds old; maximum 60 seconds.'
+    elif age > max_age_seconds:
+        code, reason = 'stale_quote', f'Quote received, but {age:.1f} seconds old; maximum {int(max_age_seconds)} seconds.'
     elif str(rate.get('quoteType', '')).lower() != 'realtime':
         code, reason = 'unknown_quote_type', 'Broker has not identified the quote as realtime.'
     return {'code': code, 'reason': reason, 'quote_at': stamp, 'age_seconds': age,
             'checked_at': now.isoformat(), 'max_age_seconds': 60}
 
 
-def read_rate_with_retries(read, sleep=None):
+def read_rate_with_retries(read, sleep=None, max_age_seconds=DEFAULT_MAX_QUOTE_AGE_SECONDS):
     """Initial read plus two stale-only retries; never retry an order or HTTP error."""
     sleep = sleep or time.sleep
     attempts = []
@@ -43,7 +46,7 @@ def read_rate_with_retries(read, sleep=None):
         except Exception as error:
             error.quote_attempts = [*attempts, {'attempt': attempt+1, 'code': 'missing_quote' if isinstance(error, MissingQuote) else 'rate_limited' if getattr(error, 'status_code', None) == 429 else 'request_failed'}]
             raise
-        result = assess_rate(rate)
+        result = assess_rate(rate, max_age_seconds=max_age_seconds)
         attempts.append({**result, 'attempt': attempt+1})
         if result['code'] != 'stale_quote' or attempt == 2:
             if result['code'] == 'stale_quote':

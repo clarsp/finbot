@@ -87,6 +87,48 @@ class NeutralReuseTests(unittest.TestCase):
                 asyncio.run(app.ResearcherAgent().analyze_news_candidate(**args))
                 self.assertEqual(adapter.research.await_count, 2)
 
+    def test_rate_limit_opens_cycle_circuit_and_records_safe_provider_diagnostics(self):
+        import makemoney as app
+
+        class RateLimitError(Exception):
+            status_code = 429
+            code = "insufficient_quota"
+            request_id = "req-test"
+            response = SimpleNamespace(headers={
+                "retry-after": "60",
+                "x-ratelimit-reset-requests": "1s",
+            })
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "test.db"
+            connection = sqlite3.connect(path)
+            connection.execute(
+                "CREATE TABLE neutral_research_cache(symbol TEXT PRIMARY KEY,fingerprint TEXT,result_json TEXT,analyzed_at REAL,reuse_count INTEGER)"
+            )
+            connection.close()
+            adapter = SimpleNamespace(
+                settings=SimpleNamespace(openai_model="test"),
+                research=AsyncMock(side_effect=RateLimitError()),
+            )
+            args = dict(
+                ticker="TSLA", company_name="Tesla", sector="Technology",
+                headlines=[{"title": "Tesla earnings"}], fundamentals={},
+                market_context={}, research_adapter=adapter,
+            )
+            agent = app.ResearcherAgent()
+            with patch.object(app, "get_connection", side_effect=lambda: sqlite3.connect(path)), patch.object(
+                app, "get_agent_rules", return_value={"researcher": {"enabled": True}}
+            ):
+                first = asyncio.run(agent.analyze_news_candidate(**args))
+                second = asyncio.run(agent.analyze_news_candidate(**{**args, "ticker": "NVDA", "company_name": "NVIDIA"}))
+
+        self.assertTrue(first["rate_limited"])
+        self.assertEqual(first["error_details"]["status_code"], 429)
+        self.assertEqual(first["error_details"]["code"], "insufficient_quota")
+        self.assertEqual(first["error_details"]["rate_limit_headers"]["retry-after"], "60")
+        self.assertTrue(second["error_details"]["circuit_open"])
+        self.assertEqual(adapter.research.await_count, 1)
+
     def test_directional_research_reuses_stable_news_while_market_context_changes(self):
         import makemoney as app
         with tempfile.TemporaryDirectory() as folder:

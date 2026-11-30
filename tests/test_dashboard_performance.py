@@ -64,6 +64,61 @@ class DashboardPerformanceTests(unittest.TestCase):
         self.assertIn('idx_trade_events_trade_id_id',indexes)
         c.close()
 
+    def test_latest_openai_research_failure_clears_after_provider_success(self):
+        app.record_agent_event(
+            'researcher', 'unavailable', 'dynamic_news_research',
+            'OpenAI request failed', 'unavailable',
+            {'openai': {
+                'status': 'unavailable',
+                'error_type': 'RateLimitError',
+                'error_details': {
+                    'status_code': 429,
+                    'code': 'credit_balance_exhausted',
+                    'request_id': 'req-test',
+                },
+            }},
+        )
+        failure = app.get_latest_openai_research_failure()
+        self.assertEqual(failure['status_code'], 429)
+        self.assertEqual(failure['error_code'], 'credit_balance_exhausted')
+        self.assertEqual(failure['request_id'], 'req-test')
+
+        app.record_agent_event(
+            'researcher', 'completed', 'dynamic_news_research',
+            'OpenAI research succeeded', 'accepted',
+            {'openai': {'status': 'available'}},
+        )
+        self.assertIsNone(app.get_latest_openai_research_failure())
+
+    def test_dashboard_shows_openai_failure_and_reload_control(self):
+        from streamlit.testing.v1 import AppTest
+
+        app.record_agent_event(
+            'researcher', 'unavailable', 'dynamic_news_research',
+            'OpenAI request failed', 'unavailable',
+            {'openai': {
+                'status': 'unavailable',
+                'error_type': 'RateLimitError',
+                'error_details': {
+                    'status_code': 429,
+                    'code': 'credit_balance_exhausted',
+                    'request_id': 'req-test',
+                },
+            }},
+        )
+        ui = AppTest.from_file(str(Path(app.__file__).with_name('streamlit_app.py')), default_timeout=30)
+        ui.session_state['auth_token'] = app.create_session_token('admin')
+        ui.session_state['authenticated'] = True
+        ui.session_state['username'] = 'admin'
+        with patch('integrations.create_broker_adapter', return_value=self.adapter):
+            ui.run()
+            self.assertFalse(ui.exception, [e.message for e in ui.exception])
+            self.assertTrue(any('OpenAI Researcher request failed' in item.value for item in ui.error))
+            self.assertTrue(any('credit_balance_exhausted' in item.value for item in ui.code))
+            self.assertTrue(any(item.label == 'Reload dashboard' for item in ui.button))
+            ui.button(key='reload_openai_research_status').click().run()
+        self.assertFalse(ui.exception, [e.message for e in ui.exception])
+
     def test_dashboard_is_lazy_and_uses_no_automatic_broker_reads(self):
         from streamlit.testing.v1 import AppTest
         tid=self.trade(status='OPEN')

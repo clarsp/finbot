@@ -140,7 +140,7 @@ def build_evidence(conn, start, end, minimum_sample=20):
     if summary['closed_positions']<minimum_sample:
         recommendations.append(f"Only {summary['closed_positions']} broker-confirmed net outcomes in this period; fewer than the {minimum_sample}-position review threshold. Continue observation; no strategy adjustment is justified by this sample alone.")
     elif summary['net_profit']<0:
-        recommendations.append('Net realized outcome is negative. Investigate policy cohorts, costs and loss concentration before proposing a controlled shadow experiment; do not infer the cause from aggregate P/L.')
+        recommendations.append('Net realized outcome is negative. Investigate policy cohorts, costs and loss concentration before proposing any controlled policy evaluation; do not infer the cause from aggregate P/L.')
     else:
         recommendations.append('Net realized outcome is positive in this period. Validate consistency across policy cohorts and later periods before increasing exposure.')
     attention=sum(bool(a['alert_at']) for a in active_actions)
@@ -149,8 +149,11 @@ def build_evidence(conn, start, end, minimum_sample=20):
     if paths:recommendations.append(f'{len(paths)} historical path analyses were generated in this period. These are retrospective reference-price scenarios, not broker-confirmed returns.')
     if attention:recommendations.append(f'{attention} unresolved broker actions need operational attention before interpreting execution quality.')
     if missing_pnl:recommendations.append(f'{missing_pnl} closed broker positions lack net P/L and are excluded from return metrics.')
-    if not shadow_counts:recommendations.append('No shadow observations are available for a paired comparison. Keep the existing experiment running.')
-    else:recommendations.append(f'{len(pairs)} completed same-trade, same-horizon shadow pairs in this period. Differences use estimated net costs and are exploratory; inspect gaps and policy cohorts before proposing a new experiment.')
+    if shadow_counts.get('ACTIVE'):
+        recommendations.append(f"{shadow_counts['ACTIVE']} unfinished counterfactual exit rows are present. These are not live positions or realized outcomes; review them only as research evidence.")
+    if pairs:recommendations.append(f'{len(pairs)} completed same-trade, same-horizon counterfactual exit pairs in this period. Differences use estimated net costs and are exploratory, not realized returns.')
+    if shadow_counts.get('DISABLED') and not shadow_counts.get('ACTIVE'):
+        recommendations.append(f"The counterfactual exit experiment is paused; {shadow_counts['DISABLED']} unfinished historical rows were frozen and are excluded from completed-pair results.")
     return dict(summary=summary,cumulative_summary=statistics(cumulative),outcomes=outcomes,groups=groups,missing_net_outcomes=missing_pnl,
         current_operations=dict(open_positions=len(open_unique),pending_closes=sum(t['status']=='EXIT_PENDING' for t in open_unique.values()),
             gross_entry_exposure=round(sum(abs(float(t.get('broker_fill_units') or t.get('quantity') or 0))*float(t.get('broker_fill_price') or t.get('entry_price') or 0) for t in open_unique.values()),2),
