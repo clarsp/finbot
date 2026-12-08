@@ -1,6 +1,7 @@
 import json
 import unittest
 from datetime import datetime,timedelta,timezone
+from unittest.mock import patch
 from position_timing import timing_fields,migrate_open_policy
 from trading_workflow import exit_reason
 
@@ -47,6 +48,7 @@ class TimingWorkflowTests(unittest.TestCase):
     trade=fixtures.DatabaseTests.trade
     row=fixtures.DatabaseTests.row
     update=fixtures.DatabaseTests.update
+    approved_strategist=fixtures.DatabaseTests.approved_strategist
 
     def test_new_entry_keeps_forecast_and_configured_cap_separate(self):
         tid=self.trade()
@@ -54,7 +56,8 @@ class TimingWorkflowTests(unittest.TestCase):
         row=c.execute("SELECT id,details FROM trade_events WHERE trade_id=? AND stage='strategy'",(tid,)).fetchone()
         details=json.loads(row['details']);details['candidate_context']['ai_analysis']['forecast_horizon_hours']=24
         c.execute('UPDATE trade_events SET details=? WHERE id=?',(json.dumps(details),row['id']));c.commit();c.close()
-        asyncio.run(app.place_analysis_candidate_demo_order(tid))
+        with patch.object(app,'StrategistAgent',return_value=self.approved_strategist('LONG')):
+            asyncio.run(app.place_analysis_candidate_demo_order(tid))
         policy=json.loads(self.row(tid)['policy_json'])
         self.assertEqual(policy['holding_hours'],48)
         self.assertIsNone(policy['max_hold_hours'])

@@ -99,13 +99,13 @@ class SizingTests(unittest.TestCase):
             self.assertIsNone(workflow.exit_reason(trade,100,now))
             self.assertIsNone(workflow.exit_reason(trade,100,now+timedelta(hours=300)))
 
-    def test_mean_reversion_needs_temporary_confident_turning_research(self):
-        candidate={'price':95,'confidence':.9,'ai_analysis':{'reaction_assessment':'temporary'},
-                   'daily_trend_context':{'atr14':10},'news_reaction':{'available':True,'anchor':110,'low':90,'high':110,'last':95,'previous':94}}
-        rules=app.DEFAULT_AGENT_RULES['strategist']
-        self.assertTrue(workflow.mean_reversion_setup(candidate,'LONG',rules)['approved'])
-        for changed in [{'confidence':.2},{'ai_analysis':{'reaction_assessment':'structural'}},{'news_reaction':{**candidate['news_reaction'],'previous':96}}]:
-            self.assertFalse(workflow.mean_reversion_setup({**candidate,**changed},'LONG',rules)['approved'])
+    def test_research_bias_and_temporary_reaction_alone_do_not_propose_direction(self):
+        candidate={'signal':'bearish','confidence':.99,
+                   'ai_analysis':{'reaction_assessment':'temporary'}}
+        self.assertEqual(
+            workflow.select_entry_side(candidate,app.DEFAULT_AGENT_RULES['strategist']),
+            'HOLD',
+        )
 
     def test_daily_bars_observe_actual_session_end_including_early_close(self):
         import strategy
@@ -195,6 +195,17 @@ class DatabaseTests(unittest.TestCase):
         app.record_trade_event(tid,'strategy','strategist','completed','accepted','Strategy passed',{'candidate_context':candidate})
         return tid
 
+    def approved_strategist(self,side):
+        strategist=MagicMock()
+        strategist.analyze_and_decide.return_value={
+            'position':side,'leverage':2,
+            'decision_gate':{
+                'accepted':True,'rejection_reasons':[],
+                'strategy_framework':'DIRECTIONAL_NEWS',
+            },
+        }
+        return strategist
+
     def row(self,tid):
         c=app.get_connection();r=dict(c.execute('SELECT * FROM trades WHERE id=?',(tid,)).fetchone());c.close();return r
 
@@ -205,7 +216,8 @@ class DatabaseTests(unittest.TestCase):
         for sentiment,side in [('bullish','LONG'),('bearish','SHORT')]:
             with self.subTest(side=side):
                 tid=self.trade(sentiment)
-                asyncio.run(app.place_analysis_candidate_demo_order(tid))
+                with patch.object(app,'StrategistAgent',return_value=self.approved_strategist(side)):
+                    asyncio.run(app.place_analysis_candidate_demo_order(tid))
                 payload=self.submit.call_args.args[0]
                 self.assertEqual(payload['side'],side)
                 self.assertIsInstance(payload['leverage'],int)
@@ -216,7 +228,7 @@ class DatabaseTests(unittest.TestCase):
                 self.assertEqual(self.row(tid)['status'],'SUBMITTED_PENDING_RECONCILIATION')
                 self.update(tid,status='CLOSED')
 
-    def test_mean_reversion_both_directions_reach_shared_order_boundary(self):
+    def test_temporary_reaction_label_cannot_bypass_fresh_direction_review(self):
         for sentiment,side,price,anchor,previous in [('bearish','LONG',95,110,94),('bullish','SHORT',105,90,106)]:
             tid=self.trade(sentiment)
             c=app.get_connection();event=c.execute("SELECT details FROM trade_events WHERE trade_id=? AND stage='strategy'",(tid,)).fetchone()
@@ -227,16 +239,16 @@ class DatabaseTests(unittest.TestCase):
             reaction=dict(available=True,anchor=anchor,low=90,high=110,last=price,previous=previous)
             quote=dict(available=True,provider='eToro',ask=price if bullish else price+.1,bid=price-.1 if bullish else price,fetched_at=datetime.now(timezone.utc).isoformat())
             with patch.object(app,'load_daily_bars',return_value=bars),patch.object(app,'load_news_reaction',return_value=reaction),patch.object(app,'fetch_market_quote',AsyncMock(return_value=quote)):
-                asyncio.run(app.place_analysis_candidate_demo_order(tid))
-            payload=self.submit.call_args.args[0]
-            self.assertEqual(payload['side'],side);self.assertEqual(payload['take_profit_price'],anchor)
-            self.assertEqual(json.loads(self.row(tid)['policy_json'])['framework'],'CONDITIONAL_MEAN_REVERSION')
-            self.update(tid,status='CLOSED')
+                with self.assertRaisesRegex(ValueError,'Fresh Strategist review'):
+                    asyncio.run(app.place_analysis_candidate_demo_order(tid))
+        self.submit.assert_not_awaited()
 
     def test_fresh_execution_rejection_cannot_be_bypassed(self):
         tid=self.trade()
         bad={'decision':'accepted','execution_ready':False,'execution_reasons':['Unverifiable existing position risk'], 'proposed_units':1,'proposed_stop':96}
-        with patch.object(app.RiskManagerAgent,'review_news_demo_candidate',return_value=bad):
+        with patch.object(app,'StrategistAgent',return_value=self.approved_strategist('LONG')),patch.object(
+            app.RiskManagerAgent,'review_news_demo_candidate',return_value=bad
+        ):
             with self.assertRaisesRegex(ValueError,'Fresh Risk Manager'):
                 asyncio.run(app.place_analysis_candidate_demo_order(tid))
         self.submit.assert_not_awaited()
@@ -259,7 +271,8 @@ class DatabaseTests(unittest.TestCase):
     def test_known_preflight_failure_is_not_marked_as_broker_rejection_or_uncertain(self):
         from brokers.errors import BrokerPreflightError
         tid=self.trade();self.submit.side_effect=BrokerPreflightError('HTTP 403 during instrument lookup')
-        with self.assertRaises(BrokerPreflightError):asyncio.run(app.place_analysis_candidate_demo_order(tid))
+        with patch.object(app,'StrategistAgent',return_value=self.approved_strategist('LONG')):
+            with self.assertRaises(BrokerPreflightError):asyncio.run(app.place_analysis_candidate_demo_order(tid))
         row=self.row(tid)
         self.assertEqual(row['status'],'ANALYSIS_ONLY')
         self.assertEqual(row['reconciliation_status'],'not_submitted')
@@ -269,7 +282,8 @@ class DatabaseTests(unittest.TestCase):
 
     def test_timeout_keeps_reference_and_blocks_blind_resubmission(self):
         tid=self.trade();self.submit.side_effect=ValueError('HTTP 408 request timed out')
-        with self.assertRaises(ValueError):asyncio.run(app.place_analysis_candidate_demo_order(tid))
+        with patch.object(app,'StrategistAgent',return_value=self.approved_strategist('LONG')):
+            with self.assertRaises(ValueError):asyncio.run(app.place_analysis_candidate_demo_order(tid))
         row=self.row(tid)
         self.assertEqual(row['status'],'RECONCILIATION_REQUIRED');self.assertTrue(row['order_reference'])
         with self.assertRaises(ValueError):asyncio.run(app.place_analysis_candidate_demo_order(tid))
@@ -282,14 +296,16 @@ class DatabaseTests(unittest.TestCase):
 
     def test_definite_rejection_releases_reserved_capital(self):
         tid=self.trade();self.submit.side_effect=ValueError('HTTP 400 invalid order')
-        with self.assertRaises(ValueError):asyncio.run(app.place_analysis_candidate_demo_order(tid))
+        with patch.object(app,'StrategistAgent',return_value=self.approved_strategist('LONG')):
+            with self.assertRaises(ValueError):asyncio.run(app.place_analysis_candidate_demo_order(tid))
         self.assertEqual(self.row(tid)['status'],'REJECTED_EXECUTION')
         self.assertEqual(self.row(tid)['allocated_capital'],0)
 
     def test_broker_costs_fit_inside_cap_and_match_lifecycle_units(self):
         tid=self.trade()
         self.adapter.estimate_order_costs.return_value={'costs':[{'currency':'USD','costType':'transactionFee','value':2}]}
-        asyncio.run(app.place_analysis_candidate_demo_order(tid))
+        with patch.object(app,'StrategistAgent',return_value=self.approved_strategist('LONG')):
+            asyncio.run(app.place_analysis_candidate_demo_order(tid))
         row=self.row(tid);policy=json.loads(row['policy_json'])
         self.assertLessEqual(row['allocated_capital']+2,200)
         self.assertEqual(policy['sizing']['units'],row['quantity'])
@@ -387,7 +403,9 @@ class DatabaseTests(unittest.TestCase):
 
     def test_sample_replay_uses_shared_gates_lifecycle_and_smaller_stake(self):
         fixture=dict(symbol='ACME',signal='bullish',confidence=.95,notes='Positive earnings',timestamp='2026-10-10T12:00Z',source='fixture')
-        with patch.object(app,'get_sample_research_inputs',return_value=[fixture]):
+        with patch.object(app,'get_sample_research_inputs',return_value=[fixture]),patch.object(
+            app,'StrategistAgent',return_value=self.approved_strategist('LONG')
+        ):
             result=asyncio.run(app.run_demo_test_workflow('ACME',10))
         self.assertEqual(result['status'],'SUBMITTED_PENDING_RECONCILIATION')
         row=self.row(result['trade_id'])
@@ -451,7 +469,11 @@ class DatabaseTests(unittest.TestCase):
     def test_multi_company_article_associations_survive_storage(self):
         article=dict(article_key='both',ticker='ACME',related_tickers=['ACME','OTHER'],title='Joint venture',fetched_at=datetime.now(timezone.utc).isoformat())
         app.save_news_articles([article])
-        self.assertEqual(set(app.group_news_candidates([article])),{'ACME','OTHER'})
+        self.assertEqual(set(app.group_news_candidates([article])),{'ACME'})
+        other_primary=dict(article_key='other-primary',ticker='OTHER',title='Other company news')
+        grouped=app.group_news_candidates([article,other_primary])
+        self.assertEqual(set(grouped),{'ACME','OTHER'})
+        self.assertTrue(any(item['ticker_association']=='related_ticker' for item in grouped['OTHER']))
         c=app.get_connection();tickers={r[0] for r in c.execute('SELECT ticker FROM article_companies')};c.close()
         self.assertEqual(tickers,{'ACME','OTHER'})
 
@@ -466,10 +488,16 @@ class DatabaseTests(unittest.TestCase):
             ui.run()
             self.assertFalse(ui.exception, [x.message for x in ui.exception])
 
-    def test_automatic_news_cycle_runs_all_agents_and_submits(self):
+    def test_automatic_news_cycle_runs_all_gates_and_submits_approved_candidate(self):
         researcher=MagicMock();researcher.analyze_news_candidate=AsyncMock(return_value=dict(status='available',signal='bearish',confidence=.95,company_relevance='direct',reaction_assessment='structural',summary='Earnings deteriorated'))
         provider=MagicMock();provider.fetch_news=AsyncMock(return_value=[dict(article_key='fixture',fetched_at=datetime.now(timezone.utc).isoformat(),ticker='ACME',title='Acme earnings fall',published_at=None)])
-        with patch.object(app,'YahooFinanceNewsProvider',return_value=provider),patch.object(app,'ResearcherAgent',return_value=researcher),patch.object(app,'get_demo_automated_trading_enabled',return_value=True),patch.object(app,'get_ai_research_enabled',return_value=False),patch.object(app,'fetch_market_trends',AsyncMock(return_value={})),patch.object(app,'get_strategy_evaluation',return_value={'status':'inconclusive'}):
+        with patch.object(app,'YahooFinanceNewsProvider',return_value=provider),patch.object(
+            app,'ResearcherAgent',return_value=researcher
+        ),patch.object(app,'StrategistAgent',return_value=self.approved_strategist('SHORT')),patch.object(
+            app,'get_demo_automated_trading_enabled',return_value=True
+        ),patch.object(app,'get_ai_research_enabled',return_value=False),patch.object(
+            app,'fetch_market_trends',AsyncMock(return_value={})
+        ),patch.object(app,'get_strategy_evaluation',return_value={'status':'inconclusive'}):
             result=asyncio.run(app.run_etoro_news_research_cycle(self.settings))
         self.assertEqual(len(result['trades']),1)
         self.submit.assert_awaited_once()

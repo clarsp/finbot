@@ -64,7 +64,7 @@ class ExchangeAvailabilityTests(unittest.TestCase):
         a._find_instrument = Mock(side_effect=lambda symbol: copy.deepcopy(self.raw))
         a._request_json = Mock(side_effect=lambda *args, **kw: {
             'eligibilities': [copy.deepcopy(self.eligibility)], 'notFoundInstrumentIds': []})
-        a.get_rate = Mock(side_effect=lambda instrument_id: copy.deepcopy(self.rate))
+        a.get_rate = Mock(side_effect=lambda instrument_id, **kwargs: copy.deepcopy(self.rate))
         return a
 
     def order(self, side='LONG', leverage=2):
@@ -113,8 +113,8 @@ class ExchangeAvailabilityTests(unittest.TestCase):
     def test_bad_or_undated_quotes_never_resolve_the_conflict(self):
         for change in [dict(date=None), dict(date='invalid'), dict(quoteType='delayed'),
                        dict(quoteType=None), dict(bid=-1), dict(ask=99),
-                       dict(date=(datetime.now(timezone.utc)-timedelta(seconds=61)).isoformat()),
-                       dict(date=(datetime.now(timezone.utc)+timedelta(seconds=20)).isoformat())]:
+                       dict(date=(datetime.now(timezone.utc)-timedelta(minutes=10)).isoformat()),
+                       dict(date=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat())]:
             with self.subTest(change=change):
                 original = self.rate.copy(); self.rate.update(change)
                 with self.assertRaises(BrokerPreflightError): self.adapter()._prepare_order(self.order())

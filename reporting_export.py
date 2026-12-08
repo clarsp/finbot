@@ -20,6 +20,7 @@ import zlib
 from agent_rule_metadata import rule_metadata
 
 SCHEMA_VERSION=1
+CLOSURE_REASON_EXPORT_VERSION=2
 MAX_REPORT_BYTES=64*1024*1024
 TARGET_REPORT_BYTES=60*1024*1024
 KINDS=('trades','events','agent_events','performance_reviews','account_history','shadow_exits','recovery_actions','configuration')
@@ -61,7 +62,7 @@ def parsed(value,default=None):
 
 
 def _priority_decision_evidence(value):
-    """Retain a small, useful company and market snapshot when detail is oversized."""
+    """Retain compact decision, company and market evidence for oversized events."""
     if not isinstance(value,dict):return {}
     analysis=value.get('analysis') if isinstance(value.get('analysis'),dict) else {}
     candidate=value.get('candidate_context') or analysis.get('candidate_context') or {}
@@ -129,6 +130,123 @@ def _priority_decision_evidence(value):
     if market_volume:result['volume_context']=market_volume
     if volume_review:result['volume_confirmation']=volume_review
     if fundamentals_review:result['fundamental_assessment']=fundamentals_review
+
+    def selected(mapping,fields):
+        if not isinstance(mapping,dict):return {}
+        return {key:mapping[key] for key in fields if key in mapping}
+
+    decision_context={}
+    research=selected(value,(
+        'decision','signal','confidence','research_reason','source','headline_count',
+        'headline_count_collected',
+    ))
+    if research:decision_context['research']=research
+
+    strategy=selected(value,(
+        'decision','decision_message','position','direction','selected_direction',
+        'leverage','strategy_framework','rejection_reasons',
+    ))
+    strategy_gate=selected(gate,(
+        'accepted','confidence','required_confidence','rejection_reasons',
+    ))
+    if strategy_gate:strategy['decision_gate']=strategy_gate
+    direction=gate.get('direction_resolution') or analysis.get('direction_resolution') or {}
+    if isinstance(direction,dict) and direction:
+        direction_summary=selected(direction,(
+            'selected_direction','selected_by','analytics_proposal','proposal_source',
+            'proposal_reason','reason','researcher_bias',
+        ))
+        proposal=direction.get('proposal_evidence')
+        if isinstance(proposal,dict):
+            proposal_summary=selected(proposal,(
+                'scores','evidence_groups','minimum_score','minimum_margin','fresh_intraday',
+            ))
+            items=proposal.get('items')
+            if isinstance(items,list):
+                proposal_items=[]
+                for item in items[:8]:
+                    if not isinstance(item,dict):continue
+                    item_summary=selected(item,('direction','family','signal','points'))
+                    detail=item.get('detail')
+                    if detail is not None and not isinstance(detail,(dict,list)):
+                        item_summary['detail']=detail
+                    proposal_items.append(item_summary)
+                proposal_summary['items']=proposal_items
+            market_gate=proposal.get('market_direction_gate')
+            if isinstance(market_gate,dict):
+                proposal_summary['market_direction_gate']=selected(
+                    market_gate,('accepted','rejection_reasons'))
+            if proposal_summary:direction_summary['proposal_evidence']=proposal_summary
+        if direction_summary:strategy['direction_resolution']=direction_summary
+    entry_setup=gate.get('entry_setup') or analysis.get('entry_setup') or value.get('entry_setup')
+    if isinstance(entry_setup,dict):
+        setup_summary=selected(entry_setup,(
+            'approved','framework','side','confirmation_owner',
+        ))
+        boundary=entry_setup.get('boundary_evidence')
+        if isinstance(boundary,dict):
+            setup_summary['boundary_evidence']=selected(boundary,(
+                'adjusted','baseline_target','selected_target','boundary_timeframe',
+                'formula','mode','requested_mode','requires_nearby_breakout',
+                'range_months','range_weeks',
+            ))
+            zone=boundary.get('zone')
+            if isinstance(zone,dict):
+                setup_summary['boundary_evidence']['zone']=selected(zone,(
+                    'kind','timeframe','low','high','period_end','period_complete',
+                ))
+        if setup_summary:strategy['entry_setup']=setup_summary
+    if strategy:decision_context['strategy']=strategy
+
+    risk=selected(value,(
+        'decision','decision_message','execution_ready','execution_reasons','position',
+        'direction','side','leverage','atr14','proposed_entry','proposed_stop',
+        'proposed_take_profit','proposed_units','required_margin','estimated_total_spend',
+        'estimated_net_target_profit','cost_inclusive_stop_risk','planned_stop_risk',
+        'holding_hours','review_after_hours','max_hold_hours','forecast_horizon_hours',
+        'reasons',
+    ))
+    breakout=value.get('breakout_assessment')
+    if isinstance(breakout,dict):
+        breakout_summary=selected(breakout,('approved','framework','reasons'))
+        boundary=breakout.get('boundary_evidence')
+        if isinstance(boundary,dict):
+            breakout_summary['boundary_evidence']=selected(boundary,(
+                'adjusted','baseline_target','selected_target','boundary_timeframe',
+                'formula','mode','requested_mode','requires_nearby_breakout',
+                'range_months','range_weeks',
+            ))
+            zone=boundary.get('zone')
+            if isinstance(zone,dict):
+                breakout_summary['boundary_evidence']['zone']=selected(zone,(
+                    'kind','timeframe','low','high','period_end','period_complete',
+                ))
+        if breakout_summary:risk['breakout_assessment']=breakout_summary
+    protection=value.get('protection') or {}
+    target=protection.get('target_selection') if isinstance(protection,dict) else None
+    if isinstance(target,dict):
+        target_summary=selected(target,(
+            'adjusted','baseline_target','selected_target','selected_target_source',
+            'boundary_timeframe','formula','mode','requested_mode','nearest_rule_target',
+            'range_boundary_target','range_months','range_weeks','requires_nearby_breakout',
+            'structure_state',
+        ))
+        obstacles=target.get('crossed_obstacles')
+        if isinstance(obstacles,list):
+            target_summary['crossed_obstacles']=[
+                selected(item,('timeframe','kind','low','high','period_end'))
+                for item in obstacles[:4] if isinstance(item,dict)
+            ]
+        assessment=target.get('entry_structure_assessment')
+        if isinstance(assessment,dict):
+            target_summary['entry_structure_assessment']=selected(assessment,(
+                'available','blocking','boundary','distance','minimum_room_atr',
+                'qualified','reason','room_atr',
+            ))
+        if target_summary:risk['target_selection']=target_summary
+    if risk:decision_context['risk']=risk
+
+    if decision_context:result['decision_context']=decision_context
     if result:
         result['evidence_source_paths']={
             'company_fundamentals':fundamentals_path,
@@ -143,6 +261,8 @@ def compact_evidence(value, budget=12000):
     cleaned=clean(value)
     encoded=json.dumps(cleaned,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()
     if len(encoded)<=budget:return cleaned
+    priority=_priority_decision_evidence(cleaned)
+    decision_context=priority.get('decision_context') if isinstance(priority,dict) else None
     def shrink(item,depth,limit,field=None):
         if isinstance(item,dict):
             if depth>=limit:
@@ -162,7 +282,10 @@ def compact_evidence(value, budget=12000):
         result=shrink(cleaned,0,depth)
         if isinstance(result,dict):
             result={**result,'reporting_evidence_summary':{'original_clean_bytes':len(encoded),'full_evidence':'Finbot primary database'}}
-        if len(json.dumps(result,separators=(',',':'),ensure_ascii=False).encode())<=budget:return result
+            if decision_context:
+                summarized={**result,'decision_context':decision_context}
+                if len(json.dumps(summarized,separators=(',',':'),ensure_ascii=False).encode())<=budget:return summarized
+        if not decision_context and len(json.dumps(result,separators=(',',':'),ensure_ascii=False).encode())<=budget:return result
     # A pathological broad object must not stop every other trade from syncing.
     scalars={k:(v[:160] if isinstance(v,str) else v) for k,v in (cleaned.items() if isinstance(cleaned,dict) else []) if v is None or isinstance(v,(str,int,float,bool))}
     result={'reporting_truncated':True,'original_clean_bytes':len(encoded),'sha256':hashlib.sha256(encoded).hexdigest(),
@@ -170,9 +293,9 @@ def compact_evidence(value, budget=12000):
     for key,value in list(scalars.items())[:24]:
         candidate={**result,'summary':{**result['summary'],key:value}}
         if len(json.dumps(candidate,separators=(',',':'),ensure_ascii=False).encode())<=budget:result=candidate
-    priority=_priority_decision_evidence(cleaned)
-    if priority:
-        candidate={**result,'summary':{**result['summary'],**priority}}
+    for key in ('decision_context','company_fundamentals','volume_context','volume_confirmation','fundamental_assessment','evidence_source_paths'):
+        if key not in priority:continue
+        candidate={**result,'summary':{**result['summary'],key:priority[key]}}
         if len(json.dumps(candidate,separators=(',',':'),ensure_ascii=False).encode())<=budget:result=candidate
     return result
 
@@ -200,6 +323,7 @@ def build_snapshot(database, *, source_id='finbot/shared-demo', profile_id=1, no
             else:columns='*'
             return [dict(r) for r in c.execute('SELECT '+columns+' FROM '+table)]
         from history_retention import MARKER,retain_trade,execution_evidence
+        from outcome_notifications import closure_reason, stamp as closure_stamp
         history_row=c.execute('SELECT value FROM app_settings WHERE key=?',(MARKER,)).fetchone() if 'app_settings' in tables else None
         history=parsed(history_row[0]) if history_row else {}
         cutoff=history.get('cutoff_utc')
@@ -243,11 +367,14 @@ def build_snapshot(database, *, source_id='finbot/shared-demo', profile_id=1, no
             canonical=bool(pid and canonical_ids.get(pid)==int(t['id']))
             fields=('id','symbol','company_name','side','status','leverage','allocated_capital','entry_price','quantity','stop_loss_price','take_profit_price','broker_order_id','broker_position_id','application_version','strategy_version','reconciliation_status','stop_state','reporting_archived')
             item={k:t.get(k) for k in fields}
+            exit_evidence={}
+            if ledger and canonical and t.get('status') in {'CLOSED','CLOSED_PNL_UNAVAILABLE'}:
+                exit_evidence=closure_reason(c,t,parsed(ledger.get('payload')),closure_stamp(ledger.get('closed_at')))
             item.update(created_at=timestamp(t.get('created_at')),opened_at=timestamp(t.get('opened_at')),closed_at=timestamp(ledger.get('closed_at') if ledger else t.get('closed_at')),
                         realized_pnl=ledger.get('net_profit') if ledger and canonical and t['status']=='CLOSED' else None,
                         broker_fees=ledger.get('fees') if ledger else t.get('broker_fees'),running_pnl=observation.get('reported_running_pnl'),
                         current_price=observation.get('current_price'),quote_at=timestamp(observation.get('quote_observed_at')),policy=policy,
-                        entry_config=parsed(t.get('config_json')),profile_id=str(profile_id),canonical_position=canonical)
+                        entry_config=parsed(t.get('config_json')),profile_id=str(profile_id),canonical_position=canonical,**exit_evidence)
             item['submitted']=bool(pid or t.get('broker_order_id'));output['trades'].append(full_clean(item))
         stages={}
         for e in sorted(events,key=lambda x:int(x['id'])):
@@ -294,6 +421,14 @@ def build_snapshot(database, *, source_id='finbot/shared-demo', profile_id=1, no
                       counts={kind:len(output[kind]) for kind in KINDS})
         return output
     finally:c.rollback();c.close()
+
+
+def closure_reason_backfill_periods(conn):
+    return {str(row[0]) for row in conn.execute(
+        "SELECT DISTINCT substr(created_at,1,10) FROM trades "
+        "WHERE status IN ('CLOSED','CLOSED_PNL_UNAVAILABLE') "
+        "AND broker_position_id IS NOT NULL AND created_at IS NOT NULL"
+    ) if row[0]}
 
 
 def encode_snapshot(snapshot):
@@ -393,6 +528,11 @@ def _publish_and_notify(settings=None, *, client=None, now=None, prepared_snapsh
                             periods.update(str(r[0])[:10] for r in c.execute(f'SELECT DISTINCT substr({column},1,10) FROM {table} WHERE {column}>=?',(since_sql,)) if r[0])
                     if 'trades' in tables:
                         periods.update(str(r[0])[:10] for r in c.execute("SELECT DISTINCT substr(created_at,1,10) FROM trades WHERE created_at>=? OR closed_at>=? OR status IN ('OPEN','EXIT_PENDING','SUBMITTED_PENDING_RECONCILIATION','RECONCILIATION_REQUIRED','SUBMITTING')",(since_sql,since_sql)) if r[0])
+                    incremental_periods=set(periods)
+                    closure_backfill_periods=set()
+                    if int(previous_manifest.get('closure_reason_export_version') or 0)<CLOSURE_REASON_EXPORT_VERSION:
+                        closure_backfill_periods=closure_reason_backfill_periods(c)
+                        periods.update(closure_backfill_periods)
                 finally:c.close()
                 # Historical archive evidence is already represented by the
                 # unchanged daily parts in the prior manifest. Re-inflating every
@@ -400,7 +540,12 @@ def _publish_and_notify(settings=None, *, client=None, now=None, prepared_snapsh
                 # full-history memory spike. Live rows are authoritative for all
                 # dirty periods; archived historical parts remain referenced.
                 snapshot=build_snapshot(settings.database_path,now=now,periods=periods,include_archived=False)
-                dirty_pairs={(kind,period) for kind in snapshot.keys() if kind in KINDS for period in periods}
+                if closure_backfill_periods:
+                    for kind in KINDS:
+                        allowed_periods=incremental_periods|closure_backfill_periods if kind=='trades' else incremental_periods
+                        snapshot[kind]=[row for row in snapshot[kind] if str(row.get('created_at') or 'undated')[:10] in allowed_periods]
+                dirty_pairs={(kind,period) for kind in KINDS for period in incremental_periods}
+                dirty_pairs.update(('trades',period) for period in closure_backfill_periods)
                 dirty_pairs.add(('configuration',snapshot['generated_at'][:10]))
                 # Configuration has one current row; replace every older configuration partition.
                 dirty_pairs.update(('configuration',part.get('period')) for part in previous_manifest.get('parts',[]) if part.get('kind')=='configuration')

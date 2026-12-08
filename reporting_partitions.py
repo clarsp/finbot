@@ -43,7 +43,7 @@ def partitions(snapshot):
         if batch:yield kind,period,batch
 
 def publish_partitioned(snapshot,client,bucket,prefix,notify,*,previous_manifest=None,rebuild_periods=None):
-    from reporting_export import KINDS
+    from reporting_export import CLOSURE_REASON_EXPORT_VERSION,KINDS
     if not prefix.startswith('finbot/reporting/') or '..' in prefix:raise ValueError('Reporting partitions require a dedicated reporting prefix.')
     rebuilt=set(rebuild_periods or ())
     descriptors=[];total=0
@@ -68,7 +68,8 @@ def publish_partitioned(snapshot,client,bucket,prefix,notify,*,previous_manifest
     counts={kind:sum(int(part.get('rows') or 0) for part in descriptors if part.get('kind')==kind) for kind in KINDS}
     manifest={k:snapshot[k] for k in ('generation_id','generated_at','source_id','profile')}
     manifest['counts']=counts
-    manifest.update(schema_version=2,parts=descriptors,compressed_bytes=total)
+    manifest.update(schema_version=2,parts=descriptors,compressed_bytes=total,
+                     closure_reason_export_version=CLOSURE_REASON_EXPORT_VERSION)
     raw=pack(manifest);data=gzip.compress(raw,compresslevel=3,mtime=0)
     if len(raw)>1024*1024:raise ValueError('Reporting manifest exceeds 1 MiB.')
     key=prefix+'/generations/'+snapshot['generation_id']+'.json.gz'

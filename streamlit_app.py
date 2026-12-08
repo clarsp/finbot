@@ -112,7 +112,7 @@ st.set_page_config(page_title=f"Finbot {APP_VERSION}", layout="wide")
 ENABLE_HTTPS = os.getenv("ENABLE_HTTPS", "false").lower() in {"1", "true", "yes", "on"}
 PUBLIC_HTTPS = ENABLE_HTTPS or os.getenv("FINBOT_PUBLIC_HTTPS", "false").lower() in {"1", "true", "yes", "on"}
 
-from agent_rule_metadata import AGENT_RULE_HELP, AGENT_RULE_LABELS
+from agent_rule_metadata import AGENT_RULE_HELP, AGENT_RULE_LABELS, LEGACY_AGENT_RULES
 
 ENV_CONFIG_PATH = Path(os.getenv("FINBOT_ENV_CONFIG_PATH", str(Path(__file__).resolve().parent / ".env.config")))
 PORTFOLIO_ACCOUNT_OPTIONS = {
@@ -4282,6 +4282,9 @@ def _main_authenticated() -> None:
         agent_rules = next((agent["rules"] for agent in summary.get("agents", []) if agent["agent_name"] == agent_name), default_rules)
         with st.sidebar.expander(agent_name.replace('_',' ').title(), key=f"agent_settings_{agent_name}", on_change="rerun") as lazy_panel:
             if lazy_panel.open:
+                legacy_settings = LEGACY_AGENT_RULES.get(agent_name, frozenset())
+                if legacy_settings:
+                    st.caption("Legacy settings are retained in saved configurations for compatibility; they do not affect current decisions and are not editable here.")
                 if agent_name == 'position_manager':
                     st.caption('Choose Profit amount or Entry ATR for arming. Amount is the default: prime above $10, major above $20 of broker-reported profit. ATR arming uses the alternative 0.5 / 1 entry ATR thresholds. Retreat distances remain 0.15 / 0.25 entry ATR in either mode. Only the selected arming thresholds apply. Broker trailing is an optional mechanism; scheduled reconfirmation continues in both modes. New price peaks start at activation; old dollar history is retained.')
                 with st.form(f"edit_rules_{agent_name}"):
@@ -4293,7 +4296,7 @@ def _main_authenticated() -> None:
                             "risk_manager": {"max_drawdown", "max_volatility", "exit_on_risk_breach", "stop_loss_pct", "openai_trend_review_enabled", "trend_opposition_min_confidence"},
                             "execution": {"max_trade_value", "paper_trading_only"},
                         }
-                        if key == "status" or (agent_name == 'position_manager' and key == 'enabled') or os.getenv("FINBOT_BROKER_PROVIDER", "dummy").lower() == "etoro" and key in inactive.get(agent_name, set()):
+                        if key == "status" or key in legacy_settings or (agent_name == 'position_manager' and key == 'enabled') or os.getenv("FINBOT_BROKER_PROVIDER", "dummy").lower() == "etoro" and key in inactive.get(agent_name, set()):
                             continue
                         label = AGENT_RULE_LABELS.get(key,key.replace("_", " ").title())
                         help_text = AGENT_RULE_HELP.get(key, "Rule applied by this agent.")
@@ -4303,7 +4306,7 @@ def _main_authenticated() -> None:
                             except (TypeError, ValueError):
                                 leverage_value = 2
                             updated[key] = st.number_input(
-                                label, min_value=1, value=leverage_value, step=1, help=help_text
+                                label, min_value=(2 if key in {"default_leverage", "minimum_leverage", "max_leverage"} else 1), value=max(2, leverage_value) if key in {"default_leverage", "minimum_leverage", "max_leverage"} else leverage_value, step=1, help=help_text
                             )
                         elif key == "conditional_mean_reversion_min_atr_multiple" and agent_name == "strategist":
                             updated[key] = st.number_input(

@@ -1,7 +1,7 @@
 """Broker-confirmed outcomes, calendar reports and a recipient-level durable outbox."""
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.message import EmailMessage
 from email.utils import format_datetime, parseaddr
 import csv
@@ -39,6 +39,29 @@ def pid(value):
     return str(value or '').removesuffix('.0')
 
 
+def matched_protection_level(trade, broker):
+    raw=broker.get('raw') or {}
+    close_value=broker.get('close_rate')
+    if close_value is None:close_value=raw.get('closeRate')
+    try:
+        close_price=Decimal(str(close_value))
+        if not close_price.is_finite() or close_price<=0:return None
+        places=max(0,min(8,-close_price.as_tuple().exponent))
+        quantum=Decimal(1).scaleb(-places)
+        reported_price=close_price.quantize(quantum,rounding=ROUND_HALF_UP)
+    except (InvalidOperation,TypeError,ValueError):
+        return None
+    matches=[]
+    for field,label in (('stop_loss_price','stop-loss'),('take_profit_price','take-profit')):
+        try:
+            level=Decimal(str(trade.get(field)))
+            if level.is_finite() and level>0 and level.quantize(quantum,rounding=ROUND_HALF_UP)==reported_price:
+                matches.append((label,level))
+        except (InvalidOperation,TypeError,ValueError):
+            continue
+    return (matches[0][0],matches[0][1],close_price,places) if len(matches)==1 else None
+
+
 def preferences(conn):
     values = dict(conn.execute("SELECT key,value FROM app_settings WHERE key IN ('closure_email_enabled','weekly_closed_report_enabled')"))
     return {key: values.get(key, 'true') == 'true' for key in ('closure_email_enabled', 'weekly_closed_report_enabled')}
@@ -68,7 +91,7 @@ def ensure_schema(conn):
 
 
 def closure_reason(conn, trade, broker, closed):
-    """Separate explicit broker reasons from Finbot intent; never infer from P/L."""
+    """Separate reported reasons, Finbot intent, and inferred protection matches."""
     labels={'stoploss':'Stop-loss', 'sl':'Stop-loss', 'takeprofit':'Take-profit',
             'tp':'Take-profit', 'manual':'Manual closure', 'manualclose':'Manual closure',
             'userrequested':'Manual closure'}
@@ -108,8 +131,15 @@ def closure_reason(conn, trade, broker, closed):
                 detail='Recorded close request: '+str(reason)[:160]
             return dict(closure_reason=label,closure_reason_basis='finbot_request',
                         closure_reason_detail=detail+' Finbot request recorded; broker confirms closure but did not identify the execution trigger.')
+    matched=matched_protection_level(trade,broker)
+    if matched:
+        label,level,close_price,places=matched
+        return dict(closure_reason=f'Likely {label} level match',closure_reason_basis='protection_level_match',
+                    closure_reason_detail=(f"Broker close price {close_price} matches the saved Finbot {label} "
+                        f"level {level} after rounding both to {places} decimal places. This is an inferred match, "
+                        "not a broker-reported trigger or recorded Finbot close request."))
     return dict(closure_reason='Unknown',closure_reason_basis='unknown',
-                closure_reason_detail='Broker history did not specify a reason and no matching submitted Finbot close request was found. Profit or exit price alone does not establish SL/TP or manual closure.')
+                closure_reason_detail='Broker history did not specify a reason, no matching submitted Finbot close request was found, and the close price did not uniquely match a saved protection level at broker-reported precision.')
 
 
 def closed_outcomes(conn, start=None, end=None, include_undated=False):

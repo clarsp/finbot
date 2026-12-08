@@ -35,7 +35,7 @@ def migrate_open_policy(trade):
         return None
     rules = json.loads(trade.get('config_json') or '{}').get('risk_manager', {})
     key = 'mean_reversion_max_hold_hours' if framework == 'CONDITIONAL_MEAN_REVERSION' else 'news_max_hold_hours'
-    interval = rules.get(key, policy.get('holding_hours', 24 if framework == 'CONDITIONAL_MEAN_REVERSION' else 48))
+    interval = rules.get(key, policy.get('holding_hours', 336))
     fields = timing_fields(interval, policy.get('forecast_horizon_hours') or policy.get('review_after_hours') or policy.get('holding_hours'))
     return {**policy, **fields, 'previous_hard_limit_hours': policy.get('max_hold_hours',policy.get('holding_hours'))}
 

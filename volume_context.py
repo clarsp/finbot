@@ -183,19 +183,9 @@ def confirmation(candidate, side, rules, now=None):
 
 
 def adjusted_rules(candidate, side, rules):
+    """Compatibility wrapper; volume evidence no longer adjusts confidence gates."""
     evidence = confirmation(candidate, side, rules)
-    adjusted = dict(rules)
-    changes = {}
-    if evidence['qualified']:
-        for key, default, cap in [('min_confidence', .7, .05),
-                                   ('fundamental_confirmation_min_confidence', .6, .05),
-                                   ('countertrend_long_min_confidence', .85, .025),
-                                   ('countertrend_short_min_confidence', .85, .025)]:
-            base = float(rules.get(key, default))
-            reduction = min(cap, max(0, float(rules.get('volume_confidence_relaxation', .05))))
-            adjusted[key] = min(base, max(.6, base - reduction))
-            changes[key] = {'baseline': base, 'effective': adjusted[key]}
-    return adjusted, {**evidence, 'thresholds': changes}
+    return dict(rules), {**evidence, 'thresholds': {}}
 
 
 def prioritize(pool, observations, limit):
@@ -216,21 +206,8 @@ def decision_note(evidence):
     if not evidence or not evidence.get('qualified'):
         return ''
     side = evidence.get('side', '')
-    labels = {'min_confidence': 'base',
-              'fundamental_confirmation_min_confidence': 'fundamentals-confirmed',
-              f'countertrend_{side.lower()}_min_confidence': f'{side} countertrend'}
-    changes = []
-    for key, label in labels.items():
-        values = evidence.get('thresholds', {}).get(key)
-        if values and values['effective'] < values['baseline']:
-            changes.append(f"{label} {values['baseline'] * 100:g}% to {values['effective'] * 100:g}%")
-    if not changes:
-        return ''
-    admission = (' This relaxation enabled strategy approval.' if evidence.get('relaxation_used') else
-                 ' Strategy also passed baseline thresholds.' if evidence.get('baseline_accepted') is True else
-                 ' Other eligibility checks still apply.')
     intraday = (f" Intraday structure {evidence.get('intraday_structure_state')}; VWAP slope {evidence.get('vwap_slope')}; EMA9/20 aligned {evidence.get('ema_aligned')}."
                 if evidence.get('intraday_confirmation_applied') else "")
-    return (f" Volume confirmation applied for {side}: RVOL {evidence['rvol']:.2f}x; "
-            f"directional VWAP distance {evidence['directional_vwap_distance_atr']:.2f} ATR. "
-            f"Confidence thresholds: {'; '.join(changes)}.{intraday}{admission} Risk allocation and limits unchanged.")
+    return (f" Volume context supports {side}: RVOL {evidence['rvol']:.2f}x; "
+            f"directional VWAP distance {evidence['directional_vwap_distance_atr']:.2f} ATR."
+            f"{intraday} It does not lower confidence thresholds, independently authorize entry, or change Risk allocation.")

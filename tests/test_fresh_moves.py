@@ -81,6 +81,7 @@ class FreshMoveWorkflowTests(unittest.TestCase):
     trade=fixtures.DatabaseTests.trade
     row=fixtures.DatabaseTests.row
     update=fixtures.DatabaseTests.update
+    approved_strategist=fixtures.DatabaseTests.approved_strategist
 
     def test_amzn_style_mixed_trend_dip_qualifies_long_only_after_recovery(self):
         c=dict(ticker='AMZN',company_name='Amazon',signal='bearish',company_news_sentiment='bearish',
@@ -89,18 +90,13 @@ class FreshMoveWorkflowTests(unittest.TestCase):
             news_reaction={'available':True,'bars':3,'anchor':243.79,'low':223.85,'high':243.79,
                            'last':225.63,'previous':225.2})
         s=app.StrategistAgent().analyze_and_decide({'tech_data':c})
-        self.assertEqual(s['position'],'LONG');self.assertTrue(s['decision_gate']['accepted'])
-        r=app.RiskManagerAgent().review_news_demo_candidate(candidate=c,strategy=s,
-            account={'available':True,'equity':10000,'cash_available':10000},
-            broker_snapshot={'available':True,'positions':[]},instrument=self.adapter.resolve_instrument.return_value,
-            atr14=c['daily_trend_context']['atr14'])
-        self.assertEqual(r['risk_budget_multiplier'],.5)
+        self.assertEqual(s['position'],'HOLD');self.assertFalse(s['decision_gate']['accepted'])
         c['news_reaction']={'available':False}
         rejected=app.StrategistAgent().analyze_and_decide({'tech_data':c})
-        self.assertEqual(rejected['position'],'LONG');self.assertFalse(rejected['decision_gate']['accepted'])
+        self.assertEqual(rejected['position'],'HOLD');self.assertFalse(rejected['decision_gate']['accepted'])
         self.submit.assert_not_awaited()
 
-    def test_mixed_rebounds_both_directions_reach_one_shared_submission(self):
+    def test_reversal_research_without_current_market_confirmation_does_not_submit(self):
         for signal,side,price,anchor,previous in [('bearish','LONG',95,110,94),('bullish','SHORT',105,90,106)]:
             tid=self.trade(signal)
             c=app.get_connection();event=c.execute("select details from trade_events where trade_id=? and stage='strategy'",(tid,)).fetchone()
@@ -110,15 +106,10 @@ class FreshMoveWorkflowTests(unittest.TestCase):
             reaction=dict(available=True,bars=3,anchor=anchor,low=90,high=110,last=price,previous=previous)
             quote=dict(available=True,provider='eToro',ask=price if side=='LONG' else price+.1,
                        bid=price-.1 if side=='LONG' else price,fetched_at=datetime.now(timezone.utc).isoformat())
-            before=self.submit.await_count
             with patch.object(app,'load_daily_bars',return_value=bars),patch.object(app,'load_news_reaction',return_value=reaction),patch.object(app,'fetch_market_quote',AsyncMock(return_value=quote)):
-                asyncio.run(app.place_analysis_candidate_demo_order(tid))
-            self.assertEqual(self.submit.await_count,before+1)
-            self.assertEqual(self.submit.call_args.args[0]['side'],side)
-            policy=json.loads(self.row(tid)['policy_json'])
-            self.assertEqual(policy['framework'],'CONDITIONAL_MEAN_REVERSION')
-            self.assertEqual(self.submit.call_args.args[0]['take_profit_price'],anchor)
-            self.update(tid,status='CLOSED')
+                with self.assertRaisesRegex(ValueError,'Fresh Strategist review'):
+                    asyncio.run(app.place_analysis_candidate_demo_order(tid))
+        self.submit.assert_not_awaited()
 
     def test_later_commentary_does_not_reset_persisted_catalyst_anchor(self):
         now=datetime.now(timezone.utc)
@@ -141,7 +132,8 @@ class FreshMoveWorkflowTests(unittest.TestCase):
         tid=self.trade();self.update(tid,status='OPEN',policy_json=json.dumps({'framework':'DIRECTIONAL_NEWS','atr14':5}))
         before=self.row(tid)['policy_json'];settings=copy.deepcopy(self.rules['position_manager'])
         new_trade=self.trade()
-        asyncio.run(app.place_analysis_candidate_demo_order(new_trade))
+        with patch.object(app,'StrategistAgent',return_value=self.approved_strategist('LONG')):
+            asyncio.run(app.place_analysis_candidate_demo_order(new_trade))
         self.assertEqual(self.row(tid)['policy_json'],before)
         self.assertEqual(self.rules['position_manager'],settings)
 
@@ -171,7 +163,9 @@ class FreshMoveWorkflowTests(unittest.TestCase):
             if len(calls)==1:first['fetched_at']='2020-01-01T00:00:00+00:00'
             return {}
         self.adapter.estimate_order_costs.side_effect=costs
-        with patch.object(app,'fetch_market_quote',AsyncMock(side_effect=[first,second])):
+        with patch.object(app,'StrategistAgent',return_value=self.approved_strategist('LONG')),patch.object(
+            app,'fetch_market_quote',AsyncMock(side_effect=[first,second])
+        ):
             asyncio.run(app.place_analysis_candidate_demo_order(tid))
         self.assertEqual(self.submit.await_count,1)
         order=self.submit.call_args.args[0]

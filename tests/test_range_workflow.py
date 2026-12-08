@@ -15,6 +15,7 @@ class RangeWorkflowTests(unittest.TestCase):
     update=fixtures.DatabaseTests.update
 
     def test_production_and_one_atr_shadow_use_different_saved_rules(self):
+        self.rules['risk_manager']['shadow_tracking_enabled']=True
         structure=structure_fixtures.RangeBoundaryTests().structure()
         result=size_order(side='LONG',entry=37,atr=10,equity=10000,cash=10000,leverage=2,
             positions=[],risk_rules={**self.rules['risk_manager'],'minimum_reward_risk':.1},

@@ -53,7 +53,7 @@ class SymbolMappingTests(unittest.TestCase):
         a=self.adapter([equity()]);a.get_rate=Mock(return_value={'bid':150,'ask':150.1,'date':datetime.now(timezone.utc).isoformat(),'quoteType':'realtime'})
         q=a.get_quote('CVX');self.assertTrue(q['executable'])
         self.assertEqual(q['ticker'],'CVX');self.assertEqual(q['quote_symbol'],'CVX.US');self.assertEqual(q['instrument']['broker_symbol'],'CVX.US')
-        a.get_rate.assert_called_once_with(1014)
+        a.get_rate.assert_called_once_with(1014, max_age_seconds=60)
         payload=a._prepare_order({'symbol':'CVX','side':'LONG','units':1,'leverage':2,'stop_loss_price':140,'take_profit_price':160})
         self.assertEqual(payload['instrumentId'],1014)
         self.assertTrue(all(call.args[0]=='GET' for call in a._request_json.call_args_list))

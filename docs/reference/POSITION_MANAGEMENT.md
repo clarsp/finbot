@@ -73,7 +73,7 @@ is in progress. Historical hourly references above describe the original rollout
 
 ## Closure reason reporting
 
-Closure and weekly outcome emails, report rows and CSV exports carry
+Closure and weekly outcome emails, dashboard report rows and CSV exports carry
 `closure_reason`, `closure_reason_basis` and `closure_reason_detail`. Explicit
 textual broker reasons identify SL/TP/manual closures when available. Otherwise,
 a matching submitted Finbot close action can supply its recorded request reason:
@@ -81,9 +81,16 @@ profit trailing (including peak/check profit/drawdown/trigger), SL/TP level
 observed, news invalidation, size breach or user request. The message distinguishes
 that request evidence from broker confirmation of the execution trigger.
 Unsubmitted/superseded actions, future-dated requests and undocumented numeric
-broker codes are not treated as causes. P/L sign and exit-price proximity do not
-establish a cause. Missing evidence is labeled Unknown. Already delivered emails
-are not resent by this change; newly generated reports include stored evidence.
+broker codes are not treated as causes. If neither source identifies a cause, a
+unique match between the broker close price and one saved stop/target at the
+close-price decimal precision may be reported only as an inferred protection
+level match. It is not proof of the broker trigger or a Finbot market-close
+request; ambiguous and non-matching levels remain Unknown. P/L and mere price
+proximity do not establish a cause. Already delivered emails are not resent by
+this change; newly generated reports include stored evidence.
+The dashboard labels broker-reported triggers separately from Finbot close
+requests and inferred protection matches; unknown reasons remain explicit in
+tables and trade details.
 
 
 ## Entry ATR price trailing — 28 October 2026

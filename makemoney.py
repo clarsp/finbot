@@ -1,4 +1,5 @@
 from recent_trend import recent_trend_note
+from agent_rule_metadata import LEGACY_AGENT_RULES
 from volume_context import load_volume_context, adjusted_rules, decision_note
 from brokers.factory import demo_execution_enabled, account_lease_name
 from brokers.contracts import instrument_blockers, validate_runtime_binding
@@ -123,6 +124,7 @@ DEFAULT_AGENT_RULES: Dict[str, Dict[str, Any]] = {
         "require_company_specific_news_for_countertrend_long": True,
         "require_current_market_quote": True,
         "default_leverage": 2,
+        "minimum_leverage": 2,
         "max_leverage": 3,
         "position_limit": 0.35,
     },
@@ -161,8 +163,8 @@ DEFAULT_AGENT_RULES: Dict[str, Dict[str, Any]] = {
         "structure_range_months": 1,
         "structure_range_weeks": 4,
         "minimum_reward_risk": 0.0,
-        "news_max_hold_hours": 48.0,
-        "mean_reversion_max_hold_hours": 24.0,
+        "news_max_hold_hours": 336.0,
+        "mean_reversion_max_hold_hours": 336.0,
         "estimated_roundtrip_cost_bps": 10.0,
         "estimated_financing_annual_pct": 8.0,
     },
@@ -1599,6 +1601,12 @@ def get_decision_timeline(start_at: Optional[str] = None, end_at: Optional[str] 
 @permission('operator')
 def update_agent_rules(agent_name: str, new_rules: Dict[str, Any]) -> Dict[str, Any]:
     current = get_agent_rules()
+    retired = set(new_rules) & LEGACY_AGENT_RULES.get(agent_name, frozenset())
+    if retired:
+        raise ValueError(
+            "These settings are retained for saved-configuration compatibility and no longer affect decisions: "
+            + ", ".join(sorted(retired))
+        )
     if agent_name == 'execution' and any(k.startswith('recovery_') for k in new_rules):
         recovery_rules = {k:v for k,v in new_rules.items() if k.startswith('recovery_')}
         update_agent_rules('position_manager', recovery_rules)
@@ -1618,7 +1626,7 @@ def update_agent_rules(agent_name: str, new_rules: Dict[str, Any]) -> Dict[str, 
     merged = dict(current.get(agent_name, DEFAULT_AGENT_RULES.get(agent_name, {})))
     merged.update(new_rules)
     for key, value in new_rules.items():
-        if key in {'trend_auto_confirm_enabled', 'recent_trend_enabled', 'volume_confirmation_enabled', 'allow_mixed_trend_reversals', 'fresh_boundary_entries_enabled'} and not isinstance(value, bool):
+        if key in {'trend_auto_confirm_enabled', 'recent_trend_enabled', 'volume_confirmation_enabled', 'fresh_boundary_entries_enabled'} and not isinstance(value, bool):
             raise ValueError(f'{key} must be true or false.')
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             if not math.isfinite(float(value)):
@@ -1629,9 +1637,9 @@ def update_agent_rules(agent_name: str, new_rules: Dict[str, Any]) -> Dict[str, 
                 raise ValueError(f"{key} cannot be negative.")
             if "confidence" in key and not 0 <= float(value) <= 1:
                 raise ValueError("Confidence thresholds must be between zero and one.")
-    for key in ("default_leverage", "max_leverage", "max_open_positions", "max_trades_per_cycle", "analysis_retention_days", "analysis_archive_retention_days", "operational_history_retention_days"):
-        if key in merged and (float(merged[key]) < 1 or not float(merged[key]).is_integer()):
-            raise ValueError(f"{key} must be a positive integer.")
+    for key in ("default_leverage", "max_leverage", "minimum_leverage", "max_open_positions", "max_trades_per_cycle", "analysis_retention_days", "analysis_archive_retention_days", "operational_history_retention_days"):
+        if key in merged and (float(merged[key]) < (2 if key in {"minimum_leverage", "default_leverage", "max_leverage"} and agent_name == "strategist" else 1) or not float(merged[key]).is_integer()):
+            raise ValueError(f"{key} must be a positive integer." + (" Strategist leverage settings must be at least 2x." if key in {"minimum_leverage", "default_leverage", "max_leverage"} and agent_name == "strategist" else ""))
     if int(merged.get("analysis_retention_days", 3)) > 365:
         raise ValueError("Analysis retention cannot exceed 365 days.")
     if int(merged.get("analysis_archive_retention_days",7)) > 365:
@@ -1641,7 +1649,7 @@ def update_agent_rules(agent_name: str, new_rules: Dict[str, Any]) -> Dict[str, 
     if int(merged.get("analysis_archive_retention_days",7)) < int(merged.get("analysis_retention_days",3)):
         raise ValueError("Archived analysis retention must be at least the active analysis retention.")
     if agent_name == 'strategist':
-        for key, low, high in [('volume_min_rvol', 1, 10), ('volume_max_vwap_distance_atr', .05, 2), ('volume_confidence_relaxation', 0, .05)]:
+        for key, low, high in [('volume_min_rvol', 1, 10), ('volume_max_vwap_distance_atr', .05, 2)]:
             value = merged.get(key)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
                 raise ValueError(f'{key} must be numeric between {low} and {high}.')
@@ -3305,7 +3313,8 @@ class StrategistAgent:
             raise ValueError("Strategist default_leverage and max_leverage must be whole numbers.")
         default_leverage = int(default_leverage_value)
         max_leverage = int(max_leverage_value)
-        leverage = min(default_leverage, max_leverage)
+        minimum_leverage = max(2, int(float(rules.get("minimum_leverage", 2))))
+        leverage = max(minimum_leverage, min(default_leverage, max_leverage))
         exit_target = (
             1 + BASE_TAKE_PROFIT_PCT
             if position == "LONG"
@@ -3428,7 +3437,7 @@ class RiskManagerAgent:
         all_rules = get_agent_rules()
         rules = all_rules.get("risk_manager", DEFAULT_AGENT_RULES["risk_manager"])
         execution_rules = all_rules.get("execution", DEFAULT_AGENT_RULES["execution"])
-        strategy_rules, volume_confirmation = adjusted_rules(candidate, strategy.get("position"), all_rules.get("strategist", DEFAULT_AGENT_RULES["strategist"]))
+        _, volume_confirmation = adjusted_rules(candidate, strategy.get("position"), all_rules.get("strategist", DEFAULT_AGENT_RULES["strategist"]))
         positions = broker_snapshot.get("positions") or []
         equity = account.get("equity")
         reasons: List[str] = []
@@ -3450,6 +3459,7 @@ class RiskManagerAgent:
             execution_reasons.append("The proposed direction is disabled in Execution settings.")
 
         recent_check = recent_entry_requirements(candidate, strategy.get("position"), all_rules.get("strategist", DEFAULT_AGENT_RULES["strategist"]))
+        reasons.extend(recent_check.get("reasons") or [])
         daily_trend = candidate.get("daily_trend_context") or {}
         structure_assessment = strategy.get("decision_gate", {}).get("structure_entry_room") or {}
         breakout_assessment = None
@@ -3472,8 +3482,6 @@ class RiskManagerAgent:
             risk_budget_multiplier = 1.0
 
         if recent_check['active']:
-            volume_confirmation['thresholds'] = ({'min_confidence': volume_confirmation['thresholds']['min_confidence']}
-                if not recent_check['countertrend'] and 'min_confidence' in volume_confirmation['thresholds'] else {})
             if recent_check['countertrend']:
                 risk_budget_multiplier = min(risk_budget_multiplier, .5)
         beta = (candidate.get('fundamentals') or {}).get('beta')
@@ -3528,8 +3536,9 @@ class RiskManagerAgent:
                 raise ValueError("Leverage must be a whole number.")
             if sizing_inputs_available:
                 requested_leverage = int(approved_leverage)
-                if requested_leverage < 1:
-                    raise ValueError("Strategist leverage must be at least 1x.")
+                minimum_leverage = max(2, int(float(all_rules.get("strategist", {}).get("minimum_leverage", 2))))
+                if requested_leverage < minimum_leverage:
+                    raise ValueError("Strategist leverage must be at least 2x.")
                 setup = strategy.get("decision_gate", {}).get("entry_setup") or strategy.get("decision_gate", {}).get("conditional_mean_reversion")
                 if (strategy.get("decision_gate", {}).get("strategy_framework") == "NEWS_BREAKOUT_CONTINUATION"
                         or (setup or {}).get("framework") == "NEWS_BREAKOUT_CONTINUATION"):
@@ -3542,7 +3551,7 @@ class RiskManagerAgent:
                 first_attempt_reasons = []
                 first_attempt_execution_reasons = []
                 selected_attempt_passed = False
-                for leverage_try in range(requested_leverage, 0, -1):
+                for leverage_try in range(requested_leverage, minimum_leverage - 1, -1):
                     attempt = size_order(
                         side=side, entry=entry, atr=atr14, equity=equity,
                         cash=account.get("cash_available") or 0, leverage=leverage_try,
@@ -3892,9 +3901,12 @@ class ExecutionAgent:
         symbol = signal["assets"][0]
         side = signal["position"]
         strategist_rules = agent_rules.get("strategist", DEFAULT_AGENT_RULES["strategist"])
-        configured_leverage = min(
-            float(strategist_rules.get("default_leverage", 2.0)),
-            float(strategist_rules.get("max_leverage", 3.0)),
+        configured_leverage = max(
+            2.0,
+            min(
+                float(strategist_rules.get("default_leverage", 2.0)),
+                float(strategist_rules.get("max_leverage", 3.0)),
+            ),
         )
         leverage = float(signal.get("leverage", configured_leverage))
         exit_target = float(signal.get("exit_target", 1.0))
@@ -3938,9 +3950,6 @@ def evaluate_strategist_gate(
     baseline_rules = rules
     recent_check = recent_entry_requirements(candidate, proposed_position, rules)
     rules, volume_confirmation = adjusted_rules(candidate, proposed_position, rules)
-    if recent_check['active']:
-        volume_confirmation['thresholds'] = ({'min_confidence': volume_confirmation['thresholds']['min_confidence']}
-            if not recent_check['countertrend'] and 'min_confidence' in volume_confirmation['thresholds'] else {})
     rejection_reasons = []
     confidence = float(candidate.get("confidence", 0.0))
     base_threshold = float(baseline_rules.get("min_confidence", 0.7))
@@ -4110,7 +4119,6 @@ def evaluate_strategist_gate(
     current_price = candidate.get("price")
     sma50 = daily_trend.get("sma50")
     atr14 = daily_trend.get("atr14")
-    mixed_allowed = trend_state == 'mixed' and rules.get('allow_mixed_trend_reversals', True)
     conditional_setup = bool(recent_check['active'] and recent_check['countertrend'])
     setup_info = (
         recent_check.get('setup') if recent_check['active'] and conditional_setup
@@ -4121,8 +4129,8 @@ def evaluate_strategist_gate(
     # reaction may oppose that context; Risk sizes the disagreement instead.
     breakout_info = {}
     if not conditional_setup:
-        breakout_info = {'approved': False, 'framework': 'NEWS_BREAKOUT_CONTINUATION',
-                         'side': proposed_position, 'confirmation_owner': 'risk_manager',
+        breakout_info = {'approved': False, 'framework': None,
+                         'side': proposed_position,
                          'boundary_evidence': {}}
         try:
             sign = 1 if proposed_position == 'LONG' else -1
@@ -4178,6 +4186,8 @@ def evaluate_strategist_gate(
     entry_floor = entry_ceiling = None
     breakout_crossed = bool((breakout_info.get('boundary_evidence') or {}).get('entry_blocked'))
     framework = 'NEWS_BREAKOUT_CONTINUATION' if breakout_crossed else None
+    if framework:
+        breakout_info.update(framework=framework, confirmation_owner='risk_manager')
     notes = ('STRATEGY: NEWS_BREAKOUT_CONTINUATION; measured boundary and follow-through evidence passed to Risk Manager.'
              if framework else None)
     if (proposed_position in {'LONG', 'SHORT'} and recent_check['active'] and not recent_check['countertrend']
@@ -4195,16 +4205,14 @@ def evaluate_strategist_gate(
                  f"STRATEGY: {framework}; ENTRY_ZONE: {entry_floor:.4f} to {entry_ceiling:.4f}; SOURCE_ATR: {atr14:g}.")
 
     baseline_accepted = None
-    if volume_confirmation['qualified']:
-        baseline_accepted = evaluate_strategist_gate(candidate, proposed_position, related_news,
-            {**baseline_rules, 'volume_confirmation_enabled': False}, risk_rules)['accepted']
     return {
         "accepted": not rejection_reasons,
         "rejection_reasons": rejection_reasons,
         "confidence": confidence,
         "base_confidence_threshold": base_threshold,
-        "volume_confirmation": {**volume_confirmation, "baseline_accepted": baseline_accepted, "relaxation_used": bool(not rejection_reasons and baseline_accepted is False)},
+        "volume_confirmation": {**volume_confirmation, "baseline_accepted": baseline_accepted, "relaxation_used": False},
         "required_confidence": required_confidence,
+        "confidence_role": "research_quality_only_not_a_trade_direction_gate",
         "countertrend_short_confidence_threshold": float(
             rules.get("countertrend_short_min_confidence", 0.85)
         ),
@@ -4759,6 +4767,16 @@ def news_candidate_lifecycle_status(
     return "ANALYSIS_ONLY"
 
 
+def news_candidate_lifecycle_notes(
+    analysis_reasons: List[str], execution_reasons: List[str],
+) -> str:
+    """Prefer the actual analysis blocker over a downstream skipped-stage note."""
+    reasons = analysis_reasons or execution_reasons
+    return "Research opportunity recorded. " + "; ".join(
+        reasons or ["Execution review complete."]
+    )
+
+
 @permission('operator')
 async def run_etoro_news_research_cycle(settings: Optional[IntegrationSettings] = None) -> Dict[str, Any]:
     """Discover news, run every agent gate, and submit eligible automated demo orders."""
@@ -5185,8 +5203,8 @@ async def run_etoro_news_research_cycle(settings: Optional[IntegrationSettings] 
             (str(article.get("published_at") or "") for article in headlines),
             default=None,
         ) or None
-        notes = "Research opportunity recorded. " + "; ".join(
-            execution_result.get("reasons") or ["Execution review complete."]
+        notes = news_candidate_lifecycle_notes(
+            analysis_reasons, execution_result.get("reasons") or [],
         )
         trade_id = save_trade(
             symbol=ticker,
@@ -5486,7 +5504,7 @@ async def _place_analysis_candidate_demo_order_once(
     atr14 = float(bars.iloc[-1]["atr14"]) if bars is not None and not bars.empty else None
     risk_strategy = strategy
     if leverage_ceiling is not None:
-        risk_strategy = {**strategy, "leverage": min(int(strategy.get("leverage") or leverage_ceiling), int(leverage_ceiling))}
+        risk_strategy = {**strategy, "leverage": max(2, min(int(strategy.get("leverage") or leverage_ceiling), int(leverage_ceiling)))}
     risk = RiskManagerAgent().review_news_demo_candidate(
         candidate=candidate, strategy=risk_strategy, account=account,
         broker_snapshot=snapshot, instrument=instrument, atr14=atr14,
@@ -5510,7 +5528,7 @@ async def _place_analysis_candidate_demo_order_once(
         if risk["proposed_units"] <= 0:
             raise ValueError("The test stake is too small for an executable order.")
     units = float(risk["proposed_units"])
-    leverage = int(risk["leverage"])
+    leverage = max(2, int(risk["leverage"]))
     cost_evidence = {"available": False, "source": "Configured cost estimate", "estimated_costs": risk["estimated_costs"]}
     try:
         cost_payload = await asyncio.to_thread(adapter.estimate_order_costs, symbol, side, units, leverage)
@@ -5534,7 +5552,7 @@ async def _place_analysis_candidate_demo_order_once(
         # Broker/API unavailability keeps the explicit configured estimate;
         # a verified cap violation remains a rejection.
         if "spending cap" in str(error):
-            if leverage > 1:
+            if leverage > 2:
                 record_trade_event(trade_id, "risk", "risk_manager", "completed", "deferred",
                     f"Broker what-if costs did not fit at {leverage}x; rerunning fresh Risk sizing at a lower leverage.",
                     {"leverage": leverage, "next_leverage_ceiling": leverage-1,
@@ -5570,7 +5588,7 @@ async def _place_analysis_candidate_demo_order_once(
                      units*float(entry)/leverage*float(risk_rules_now.get('max_planned_loss_margin_pct',.1)))
     if total_loss>final_budget+1e-6 or risk['estimated_net_target_profit']<=0 or risk['estimated_net_target_profit']+1e-6<float(risk_rules_now.get('minimum_reward_risk',0))*total_loss:
         message = 'Final broker costs violate the cost-inclusive loss budget or minimum net reward/risk; no order submitted.'
-        if leverage > 1:
+        if leverage > 2:
             record_trade_event(trade_id, "risk", "risk_manager", "completed", "deferred",
                 f"{message} Rechecking with a lower leverage configuration.",
                 {"leverage": leverage, "next_leverage_ceiling": leverage-1,
@@ -5914,6 +5932,7 @@ async def run_trading_cycle(use_openai: Optional[bool] = None) -> Dict[str, Any]
         }
         strategy = strategist.analyze_and_decide(candidate_market)
         strategy_leverage = float(strategy["leverage"])
+        strategy_leverage = max(2.0, float(strategy_leverage))
         if strategy_leverage > 0:
             stop_loss_price, take_profit_price, strategy["exit_target"] = calculate_leveraged_exit_prices(
                 entry_price=entry_price,

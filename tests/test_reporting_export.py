@@ -22,14 +22,14 @@ class ReportingExportTests(unittest.TestCase):
         CREATE TABLE broker_closed_positions(position_id TEXT,net_profit REAL,closed_at TEXT,fees REAL);
         CREATE TABLE archived_analysis(trade_id INTEGER,payload BLOB);
         CREATE TABLE agent_rules(agent_name TEXT,rules_json TEXT);
-        CREATE TABLE broker_actions(id INTEGER,trade_id INTEGER,created_at REAL,updated_at REAL,next_check_at REAL,payload TEXT);''')
+        CREATE TABLE broker_actions(id INTEGER,trade_id INTEGER,created_at REAL,updated_at REAL,next_check_at REAL,payload TEXT,kind TEXT,state TEXT,attempts INTEGER,order_id TEXT,position_id TEXT,last_attempt_at REAL);''')
         c.execute('INSERT INTO trades VALUES (1,?,?,?,?,?,?)',('MA','CLOSED','p1','2026-10-19 10:00:00',json.dumps({'api_key':'DO_NOT_EXPORT_CREDENTIAL_123','atr14':12}),json.dumps({'execution':{'max_order_units':5,'password':'DO_NOT_EXPORT_CREDENTIAL_123'}})))
         c.execute('INSERT INTO trades VALUES (2,?,?,?,?,?,?)',('MA','CLOSED','p1','2026-10-19 11:00:00','{}','{}'))
         c.execute('INSERT INTO broker_closed_positions VALUES (?,?,?,?)',('p1',42,'2026-10-20 10:00:00',0))
         c.execute('INSERT INTO trade_events VALUES (1,1,?,?,?,?,?)',('risk','risk_manager','accepted','2026-10-19 10:00:00','{}'))
         c.execute('INSERT INTO trade_events VALUES (2,1,?,?,?,?,?)',('risk','risk_manager','accepted','2026-10-19 11:00:00','{}'))
         c.execute('INSERT INTO archived_analysis VALUES (?,?)',(3,zlib.compress(json.dumps({'trade':{'id':3,'symbol':'MSFT','status':'REJECTED_STRATEGY'},'events':[]}).encode())))
-        c.execute('INSERT INTO broker_actions VALUES (1,1,0,60,120,?)',('{}',))
+        c.execute('INSERT INTO broker_actions(id,trade_id,created_at,updated_at,next_check_at,payload) VALUES (1,1,0,60,120,?)',('{}',))
         c.execute('INSERT INTO agent_rules VALUES (?,?)',('position_manager',json.dumps({'profit_trailing_prime_arm_atr':.5,'profit_trailing_major_arm_atr':1,'profit_trailing_prime_retreat_atr':.15,'profit_trailing_major_retreat_atr':.25})))
         c.execute('INSERT INTO agent_rules VALUES (?,?)',('risk_manager','{"stop_atr_multiple":2}'));c.commit();c.close()
         before=path.read_bytes();s=r.build_snapshot(path,now=datetime(2026,10,20,tzinfo=timezone.utc))
@@ -45,6 +45,79 @@ class ReportingExportTests(unittest.TestCase):
         assert 'DO_NOT_EXPORT_CREDENTIAL_123' not in json.dumps(s)
         assert json.loads(gzip.decompress(r.encode_snapshot(s)))==s
         with self.assertRaises(ValueError):r.build_snapshot(path,profile_id=2)
+
+    def test_closed_trade_exit_reason_export_uses_verified_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'test.db';c=sqlite3.connect(path)
+            c.executescript('''CREATE TABLE trades(id INTEGER PRIMARY KEY,symbol TEXT,status TEXT,broker_position_id TEXT,created_at TEXT,side TEXT,policy_json TEXT,config_json TEXT,stop_loss_price REAL,take_profit_price REAL);
+            CREATE TABLE broker_closed_positions(position_id TEXT,net_profit REAL,closed_at TEXT,fees REAL,payload TEXT);
+            CREATE TABLE broker_actions(id INTEGER PRIMARY KEY,trade_id INTEGER,kind TEXT,state TEXT,attempts INTEGER,order_id TEXT,position_id TEXT,last_attempt_at REAL,payload TEXT,created_at REAL);''')
+            created='2026-10-19T10:00:00Z';closed='2026-10-20T10:00:00Z'
+            for trade_id,symbol,status,position_id in ((1,'AAA','CLOSED','p1'),(2,'BBB','CLOSED','p2'),(3,'CCC','CLOSED_PNL_UNAVAILABLE','p3')):
+                c.execute('INSERT INTO trades VALUES (?,?,?,?,?,?,?,?,?,?)',(trade_id,symbol,status,position_id,created,'LONG','{}','{}',None,None))
+            c.execute('INSERT INTO trades VALUES (?,?,?,?,?,?,?,?,?,?)',(4,'HDB','CLOSED','p4',created,'LONG','{}','{}',27.56,28.7742144039699))
+            c.execute('INSERT INTO trades VALUES (?,?,?,?,?,?,?,?,?,?)',(5,'AMB','CLOSED','p5',created,'LONG','{}','{}',28.771,28.7742144039699))
+            c.execute('INSERT INTO broker_closed_positions VALUES (?,?,?,?,?)',('p1',4,closed,0,json.dumps({'raw':{'closeReason':'Stop Loss'}})))
+            c.execute('INSERT INTO broker_closed_positions VALUES (?,?,?,?,?)',('p2',3,closed,0,'{}'))
+            c.execute('INSERT INTO broker_closed_positions VALUES (?,?,?,?,?)',('p3',None,closed,0,'{}'))
+            c.execute('INSERT INTO broker_closed_positions VALUES (?,?,?,?,?)',('p4',1.35,closed,0,json.dumps({'close_rate':28.77,'raw':{'closeRate':28.77}})))
+            c.execute('INSERT INTO broker_closed_positions VALUES (?,?,?,?,?)',('p5',1.35,closed,0,json.dumps({'close_rate':28.77,'raw':{'closeRate':28.77}})))
+            close_evidence={'reason':'profit_trailing:drawdown','profit_trailing':{'basis':'entry_atr_v1','tier':'prime','arming_basis':'amount','peak_profit_usd':3,'entry_price':100,'entry_atr':2,'best_price':102,'current_price':101.8,'retreat_atr':0.1,'allowed_retreat_atr':0.15,'trigger_price':101.7,'profit_usd':2.5}}
+            c.execute('INSERT INTO broker_actions VALUES (?,?,?,?,?,?,?,?,?,?)',(1,2,'close','CLOSED',1,'close-2','p2',datetime.fromisoformat(closed.replace('Z','+00:00')).timestamp(),json.dumps(close_evidence),1))
+            c.commit();c.close()
+            snapshot=r.build_snapshot(path,now=datetime(2026,10,20,12,tzinfo=timezone.utc))
+            trades={trade['id']:trade for trade in snapshot['trades']}
+            self.assertEqual((trades[1]['closure_reason'],trades[1]['closure_reason_basis']),('Stop-loss','broker_reported'))
+            self.assertEqual((trades[2]['closure_reason'],trades[2]['closure_reason_basis']),('Profit trailing exit','finbot_request'))
+            self.assertIn('Finbot request recorded',trades[2]['closure_reason_detail'])
+            self.assertEqual((trades[3]['closure_reason'],trades[3]['closure_reason_basis']),('Unknown','unknown'))
+            self.assertIsNone(trades[3]['realized_pnl'])
+            self.assertEqual((trades[4]['closure_reason'],trades[4]['closure_reason_basis']),('Likely take-profit level match','protection_level_match'))
+            self.assertIn('inferred match',trades[4]['closure_reason_detail'])
+            self.assertIn('not a broker-reported trigger',trades[4]['closure_reason_detail'])
+            self.assertEqual((trades[5]['closure_reason'],trades[5]['closure_reason_basis']),('Unknown','unknown'))
+            self.assertNotIn('closeReason',json.dumps(snapshot))
+
+    def test_closure_reason_backfill_periods_only_include_linked_closed_trades(self):
+        c=sqlite3.connect(':memory:')
+        c.execute('CREATE TABLE trades(status TEXT,broker_position_id TEXT,created_at TEXT)')
+        c.executemany('INSERT INTO trades VALUES (?,?,?)',[
+            ('CLOSED','p1','2026-10-19T10:00:00Z'),
+            ('CLOSED_PNL_UNAVAILABLE','p2','2026-10-20T10:00:00Z'),
+            ('OPEN','p3','2026-10-21T10:00:00Z'),
+            ('CLOSED',None,'2026-10-22T10:00:00Z'),
+            ('REJECTED_STRATEGY','p4','2026-10-23T10:00:00Z'),
+        ])
+        self.assertEqual(r.closure_reason_backfill_periods(c),{'2026-10-19','2026-10-20'})
+        c.close()
+
+    def test_first_incremental_export_rebuilds_closed_trade_days_only(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'test.db';c=sqlite3.connect(path)
+            c.execute('CREATE TABLE trades(status TEXT,broker_position_id TEXT,created_at TEXT,closed_at TEXT)')
+            c.execute("INSERT INTO trades VALUES ('CLOSED','p1','2026-10-19T10:00:00Z','2026-10-20T10:00:00Z')")
+            c.commit();c.close()
+            previous={'generated_at':'2026-10-21T11:00:00Z','closure_reason_export_version':1,'parts':[]}
+            client=Mock();client.get_object.side_effect=[
+                {'Body':io.BytesIO(json.dumps({'schema_version':2,'object_key':'manifest.gz'}).encode())},
+                {'Body':io.BytesIO(gzip.compress(json.dumps(previous).encode()))},
+            ]
+            snapshot={kind:[] for kind in r.KINDS}
+            snapshot.update(schema_version=1,generation_id='new',generated_at='2026-10-22T12:00:00Z',source_id='finbot/shared-demo',profile={'id':'1'})
+            snapshot['trades']=[{'id':1,'created_at':'2026-10-19T10:00:00Z'}]
+            snapshot['events']=[{'id':1,'created_at':'2026-10-19T10:00:00Z'}]
+            settings=SimpleNamespace(database_path=str(path),bucket='datadb')
+            env={'FINBOT_REPORTING_ENABLED':'true','FINBOT_REPORTING_NOTIFY_URL':'https://reports.example/sync','FINBOT_REPORTING_SHARED_SECRET':'x'*64}
+            with patch('s3_backup.configuration_environment',return_value=env),patch.object(r,'build_snapshot',return_value=snapshot) as build,patch('reporting_partitions.publish_partitioned',return_value={'status':'imported'}) as publish:
+                r._publish_and_notify(settings,client=client,now=datetime(2026,10,22,12,tzinfo=timezone.utc))
+            self.assertEqual(build.call_args.kwargs['periods'],{'2026-10-19','2026-10-22'})
+            self.assertEqual(snapshot['trades'],[{'id':1,'created_at':'2026-10-19T10:00:00Z'}])
+            self.assertEqual(snapshot['events'],[])
+            rebuilt=publish.call_args.kwargs['rebuild_periods']
+            self.assertIn(('trades','2026-10-19'),rebuilt)
+            self.assertNotIn(('events','2026-10-19'),rebuilt)
 
 
     def test_clean_finite_and_credentials(self):
@@ -159,6 +232,89 @@ class EvidenceSizeRegressionTests(unittest.TestCase):
         original=json.dumps(snapshot);encoded=r.encode_snapshot(snapshot)
         self.assertEqual(json.dumps(snapshot),original)
         self.assertEqual(len(json.loads(gzip.decompress(encoded))['events']),3)
+
+    def test_oversized_events_preserve_research_strategy_and_risk_context(self):
+        noise={f'noise_{index}':{'nested':{'payload':'x'*1000}} for index in range(40)}
+        cases=(
+            (
+                {'decision':'accepted','signal':'bullish','confidence':0.7,'research_reason':'Relevant catalyst'},
+                ('research',{'decision':'accepted','confidence':0.7,'signal':'bullish','research_reason':'Relevant catalyst'}),
+            ),
+            (
+                {'decision_gate':{
+                    'accepted':True,
+                    'direction_resolution':{
+                        'selected_direction':'LONG',
+                        'proposal_evidence':{
+                            'scores':{'LONG':2.8,'SHORT':0.0},
+                            'evidence_groups':{'LONG':['volume','vwap'],'SHORT':[]},
+                            'items':[{'direction':'LONG','family':'volume','signal':'directional volume','points':0.8}],
+                        },
+                    },
+                    'entry_setup':{
+                        'approved':False,'framework':'NEWS_BREAKOUT_CONTINUATION','side':'LONG',
+                        'boundary_evidence':{'boundary_timeframe':'monthly','selected_target':331.04},
+                    },
+                }},
+                ('strategy',None),
+            ),
+            (
+                {
+                    'decision':'rejected','decision_message':'Breakout boundary was not crossed.',
+                    'reasons':['No crossed observed monthly/weekly boundary.'],
+                    'proposed_entry':295.41,'proposed_stop':277.59,'proposed_take_profit':322.14,
+                    'proposed_units':0.676,'required_margin':100.0,
+                    'estimated_net_target_profit':17.57,'holding_hours':48,'review_after_hours':24,
+                    'breakout_assessment':{
+                        'approved':False,'framework':'NEWS_BREAKOUT_CONTINUATION',
+                        'reasons':['No crossed observed monthly/weekly boundary.'],
+                        'boundary_evidence':{'boundary_timeframe':'monthly','selected_target':331.04},
+                    },
+                },
+                ('risk',None),
+            ),
+        )
+        for detail,(stage,expected) in cases:
+            with self.subTest(stage=stage):
+                compact=r.compact_evidence({**detail,**noise},2500)
+                self.assertTrue(compact['reporting_truncated'])
+                context=compact['summary']['decision_context'][stage]
+                if expected is not None:
+                    self.assertEqual(context,expected)
+                elif stage=='strategy':
+                    self.assertEqual(context['direction_resolution']['selected_direction'],'LONG')
+                    self.assertEqual(context['direction_resolution']['proposal_evidence']['evidence_groups']['LONG'],['volume','vwap'])
+                    self.assertEqual(context['entry_setup']['framework'],'NEWS_BREAKOUT_CONTINUATION')
+                    self.assertEqual(context['entry_setup']['boundary_evidence']['selected_target'],331.04)
+                else:
+                    self.assertEqual(context['reasons'],['No crossed observed monthly/weekly boundary.'])
+                    self.assertEqual(context['proposed_stop'],277.59)
+                    self.assertEqual(context['proposed_take_profit'],322.14)
+                    self.assertEqual(context['estimated_net_target_profit'],17.57)
+                    self.assertEqual(context['holding_hours'],48)
+                    self.assertEqual(context['review_after_hours'],24)
+
+    def test_strategy_decision_context_survives_nested_evidence_shrinking(self):
+        detail={
+            'decision_gate':{
+                'accepted':True,
+                'direction_resolution':{
+                    'selected_direction':'LONG',
+                    'proposal_evidence':{
+                        'scores':{'LONG':2.8,'SHORT':0.0},
+                        'evidence_groups':{'LONG':['volume','vwap'],'SHORT':[]},
+                    },
+                },
+                'entry_setup':{'approved':False,'framework':'NEWS_BREAKOUT_CONTINUATION','side':'LONG'},
+            },
+            'candidate_context':{'bars':[{'close':index,'description':'x'*1000} for index in range(24)]},
+        }
+        compact=r.compact_evidence(detail,5000)
+        self.assertLessEqual(len(json.dumps(compact,separators=(',',':')).encode()),5000)
+        self.assertIn('reporting_evidence_summary',compact)
+        self.assertEqual(compact['decision_context']['strategy']['direction_resolution']['selected_direction'],'LONG')
+        self.assertEqual(compact['decision_context']['strategy']['direction_resolution']['proposal_evidence']['evidence_groups']['LONG'],['volume','vwap'])
+        self.assertEqual(compact['decision_context']['strategy']['entry_setup']['framework'],'NEWS_BREAKOUT_CONTINUATION')
 
     def test_failed_export_records_status_without_provider_secrets(self):
         from unittest.mock import patch

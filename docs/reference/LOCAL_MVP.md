@@ -49,20 +49,13 @@ reaction but cannot substitute for it.
 
 Directional entries use a stop 2×ATR14 from entry and a target 1.5 times that stop distance by default. LONG stop/target are below/above entry; SHORT stop/target are above/below entry. After the actual fill is reported, these offsets are applied to the fill and broker protection is updated when necessary. A PATCH acknowledgment is not confirmation that the levels changed.
 
-**Conditional mean reversion:** only research explicitly identifying a temporary reaction can propose the opposite-news track:
-
-- Bullish daily trend + temporary bearish news: LONG after a measured dip and recovery.
-- Bearish daily trend + temporary bullish news: SHORT after a measured burst and reversal.
-
-The approved 30 October `news_reaction_v3` update also permits these measured
-reversals in a mixed daily trend at half risk, controlled by
-`strategist.allow_mixed_trend_reversals` (enabled). An established opposing trend
-still requires its configured higher countertrend confidence. Direction selection
-is shared by initial analysis, Strategist and final order review.
-
-The reference is the completed five-minute close immediately before the news timestamp. At least two completed post-news bars are required. The excursion from that anchor must exceed 1.25×ATR14 by default; recovery from the extreme must reach 0.2×ATR14, and the latest completed close must turn in the intended direction. Research confidence must reach 70%. The target is the pre-news anchor; the stop is 0.25×ATR14 beyond the reaction extreme. The actual entry must retain a favorable stop/target and pass the normal cost/reward and risk gates. Failed conditions reject this setup. This replaces the earlier SMA-distance-only interpretation; old decisions retain their stored evidence.
-
-Notes carry `STRATEGY: CONDITIONAL_MEAN_REVERSION; ENTRY_ZONE: ... to ...; SOURCE_ATR: ...` for downstream agents. All thresholds are agent settings.
+**Measured countertrend entries:** when a selected side opposes an available recent
+price trend, Strategy and Risk require fresh post-news displacement and
+follow-through in that direction. Researcher confidence alone cannot authorize a
+reversal. The historical v3 mean-reversion thresholds (temporary-reaction
+classification, minimum ATR excursion, recovery amount, and stop cushion) remain
+in saved configurations for compatibility, but are not the current V7 entry
+gate. Existing stops, structure targets, cost and portfolio checks still apply.
 
 ## Order eligibility and sizing
 
@@ -364,17 +357,20 @@ and the [calendar catalog](https://github.com/gerrymanoim/exchange_calendars).
 Workflow `news_reaction_v3` uses one shared direction selector for proposals and
 fresh submission. Temporary negative reactions can qualify LONG after measured
 recovery; temporary positive reactions can qualify SHORT after measured reversal.
-Mixed daily trends are allowed with half risk (`allow_mixed_trend_reversals=true`).
-Existing 70% confidence, >1.25 ATR excursion, >=0.2 ATR recovery/turning close and
-0.25 ATR stop cushion remain. Established opposing trends retain their higher
-countertrend confidence. Missing reversal evidence does not authorize an entry.
+This is a historical v3 description, not the current V7 rule set. The former
+`allow_mixed_trend_reversals` and mean-reversion confidence/ATR settings are
+retained only for saved-configuration compatibility; they do not affect current
+decisions.
+Missing measured reversal evidence does not authorize a current countertrend entry.
 
 `fresh_boundary_entries_enabled=true` allows directional continuation beyond a
 recorded monthly/weekly boundary only when Risk Manager confirms at least two
 completed post-event closes and that the executable entry holds beyond the
 boundary plus 0.1 ATR, with the latest close progressing in the trade direction.
-Strategist supplies the boundary context; Risk owns this confirmation. Direction-aligned confidence
-and existing portfolio checks still apply. These entries retain ATR stops and
+Strategist selects this framework only when boundary evidence shows a crossing;
+ordinary V7 combined-evidence entries do not require a boundary crossing.
+Risk owns breakout confirmation. Direction-aligned confidence and existing
+portfolio checks still apply. These entries retain ATR stops and
 the <=3 ATR baseline target, capped by an actual opposing level ahead when one
 exists. Missing structure is distinct from an observed crossed boundary and
 cannot establish breakout confirmation. Rejected target calculations never
@@ -430,29 +426,26 @@ limit coverage. Volume observations accompany research and candidate lifecycle d
 
 Strategist controls:
 
-- `volume_confirmation_enabled=true` enables conditional confidence relaxation.
+- `volume_confirmation_enabled=true` enables fresh RVOL/VWAP confirmation when
+  recent-trend direction opposes the Researcher bias, and the fresh strong
+  opposing-tape deferral.
 - `volume_min_rvol=1.5` requires above-normal participation.
 - `volume_max_vwap_distance_atr=0.75` bounds entry stretch on the proposed side.
-- `volume_confidence_relaxation=0.05` allows at most five percentage points off
-  ordinary directional thresholds; countertrend reductions are capped at 0.025.
-  An effective threshold never drops below 0.60, and a baseline already below
-  that floor is never raised.
+- `volume_confidence_relaxation` is a legacy saved setting and has no effect:
+  volume evidence does not lower Researcher-confidence thresholds or change
+  allocation.
 
 LONG requires current entry and latest completed close at/above VWAP and an
 upward last-close change; SHORT mirrors these requirements below VWAP and downward.
-High RVOL alone never qualifies. Conditional mean-reversion confidence, excursion,
-recovery and stop rules remain unchanged, as does reversal direction selection.
-The evidence can support a measured reversal but never substitutes for its setup.
-
-Strategy and Risk Manager use the same directional threshold helper. Risk Manager
-retains half allocation for mixed/opposing/unavailable trends and all original
-portfolio, cost, protection, broker and execution gates. No extra leverage or
-position size is authorized. Missing/invalid/stale volume restores baseline rules.
-Final submission reloads volume and recomputes qualification; saved approval cannot
-bypass a missing fresh confirmation. Gate evidence includes baseline/effective
-thresholds, baseline acceptance and whether relaxation actually admitted the candidate;
-Risk Manager records confirmation and its unchanged budget multiplier. These are
-experimental qualification rules, not calibrated confidence or proven profitability.
+High RVOL alone never qualifies. Strategy and Risk Manager use the same
+`recent_entry_requirements` guard: fresh volume confirmation is required when the
+selected side follows recent trend but opposes Researcher bias; a side opposing
+recent trend instead needs measured post-news displacement and follow-through.
+Volume evidence does not adjust confidence thresholds, allocation or leverage.
+Mixed/opposing/unavailable trend sizing and all portfolio, cost, protection,
+broker and execution gates remain separate. Final submission reloads volume and
+recomputes any required confirmation; a saved approval cannot bypass stale or
+missing evidence.
 
 ## Recent price direction — 3 November 2026
 
@@ -483,25 +476,23 @@ recent high/low ranges or completed weekly direction confirms. Otherwise it is
 mixed/unavailable, explicitly recorded rather than forcing a direction. This is
 an experimental deterministic classification, not a calibrated probability.
 
-With `strategist.recent_trend_enabled=true` (default), an available directional
-recent trend determines LONG/SHORT bias for otherwise directional, eligible news
-research. Neutral/irrelevant research still cannot authorize entry. Fundamental
-metrics remain visible but neither lower nor raise confidence thresholds on this
-path; original confidence is retained as an uncalibrated research-quality
-prerequisite, never converted into a probability for the opposite trade direction.
+With `strategist.recent_trend_enabled=true` (default), available recent direction
+adds evidence to the combined LONG/SHORT score; it cannot choose a side by itself.
+The selected side still needs independent fresh market evidence, score separation
+and all other entry checks. Neutral/irrelevant research cannot authorize entry.
+Fundamental metrics remain visible as context and do not override the market
+direction or gate it with Researcher confidence.
 
-If news opposes the recent bias, fresh direction-aligned RVOL/VWAP and completed-bar
-follow-through are required before entry. This timing check uses the existing
-volume thresholds independently of whether optional volume *confidence relaxation*
-is enabled. A countertrend entry requires temporary-reaction classification, the
-existing measured mean-reversion setup and the original side-specific countertrend
-confidence threshold (no volume discount). High confidence or company quality
-alone cannot authorize reversal. Strategy and Risk Manager share these guards.
+If a selected side follows recent trend but opposes the Researcher bias, fresh
+direction-aligned RVOL/VWAP follow-through is required. If the selected side
+opposes recent trend, measured post-news displacement and follow-through are
+required instead. High confidence or company quality alone cannot authorize a
+reversal. Strategy and Risk Manager share these checks; fresh submission repeats
+them against current evidence.
 
-Missing/mixed recent direction or a disabled control retains the prior news/SMA
-rules with an explicit fallback message. The control is exposed through existing
-GUI metadata, reporting and validated Telegram settings. This fallback does not
-invent a recent trend or make missing optional evidence an execution failure.
+Missing/mixed recent direction or a disabled control does not invent a trend; the
+normal combined V7 evidence rules still apply. The control is exposed through the
+existing GUI, reporting metadata and validated Telegram settings.
 
 Normal trend-following entries use `RECENT_TREND_CONTINUATION`, with existing ATR
 protection, structure targets, cost/quote/broker eligibility and prospective shadow
@@ -527,6 +518,11 @@ countertrend reversal when required by recent-trend entry rules. Confidence, ris
 cost, fresh broker quote and execution checks still apply. Missing/stale/failed
 measurements remain unconfirmed; demo mode does not fabricate confirmation.
 
+When recent-trend direction opposes the Researcher bias, fresh RVOL/VWAP
+follow-through is required. When the selected side opposes the recent trend,
+measured post-news reversal evidence is required instead. Entries aligned with
+both signals need no extra auto-confirmation.
+
 OFF holds recent-trend entries needing confirmation for review, including requests
 through the manual submission boundary. It does not bypass the measurements or
 provide a manual approval override. Ordinary aligned entries needing no additional
@@ -537,3 +533,9 @@ Strategy/Risk decision messages and snapshots identify auto-confirm ON/OFF and
 `confirmed`, `awaiting_measurement`, `automatic_confirmation_disabled` or
 `not_required`. The shared guard rechecks the current setting at final submission.
 GUI and validated Telegram controls can change it later.
+
+Legacy Researcher-confidence thresholds, company-news toggles, mixed-trend
+reversal toggle and v3 mean-reversion ATR settings remain stored for compatibility
+but cannot be edited or used to change current decisions. Volume confidence
+relaxation is also inactive; volume remains useful as direct market evidence and
+as fresh confirmation for entries that require it.

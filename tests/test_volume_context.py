@@ -108,22 +108,20 @@ class VolumeGateTests(unittest.TestCase):
         gate=app.evaluate_strategist_gate(c,'LONG',[],app.DEFAULT_AGENT_RULES['strategist'])
         self.assertFalse(gate['accepted']);self.assertIn('20 session minutes', ' '.join(gate['rejection_reasons']))
 
-    def test_both_directions_admit_borderline_candidate_and_record_baseline(self):
+    def test_volume_context_is_informational_without_confidence_relaxation(self):
         for side in ['LONG','SHORT']:
             c=candidate(side)
             gate=app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])
             self.assertTrue(gate['accepted'],gate['rejection_reasons'])
-            self.assertAlmostEqual(gate['required_confidence'],.65)
-            self.assertTrue(gate['volume_confirmation']['relaxation_used'])
-            self.assertFalse(gate['volume_confirmation']['baseline_accepted'])
+            self.assertEqual(gate['required_confidence'],0.0)
+            self.assertFalse(gate['volume_confirmation']['relaxation_used'])
+            self.assertIsNone(gate['volume_confirmation']['baseline_accepted'])
             note=decision_note(gate['volume_confirmation'])
-            self.assertIn(f'Volume confirmation applied for {side}',note)
-            self.assertIn('70% to 65%',note)
-            self.assertIn('85% to 82.5%',note)
-            self.assertIn('enabled strategy approval',note)
-            self.assertIn('Risk allocation and limits unchanged',note)
+            self.assertIn(f'Volume context supports {side}',note)
+            self.assertIn('does not lower confidence thresholds',note)
+            self.assertIn('independently authorize entry',note)
 
-    def test_absent_disabled_stale_wrong_side_stretched_or_fading_cannot_relax(self):
+    def test_volume_quality_does_not_create_a_confidence_gate(self):
         for side in ['LONG','SHORT']:
             for condition in ['absent','disabled','stale','future','wrong','stretch','fading','low']:
                 c=candidate(side);rules=copy.deepcopy(app.DEFAULT_AGENT_RULES['strategist'])
@@ -136,24 +134,53 @@ class VolumeGateTests(unittest.TestCase):
                 if condition=='fading':c['volume_context']['previous']=110 if side=='LONG' else 90
                 if condition=='low':c['volume_context']['rvol']=.9
                 gate=app.evaluate_strategist_gate(c,side,[],rules)
-                self.assertFalse(gate['accepted'],(side,condition))
+                self.assertTrue(gate['accepted'],(side,condition,gate['rejection_reasons']))
+                self.assertEqual(gate['required_confidence'],0.0)
                 self.assertEqual(decision_note(gate['volume_confirmation']),'')
 
-    def test_floor_and_countertrend_cap_and_reversal_threshold_preserved(self):
+    def test_legacy_confidence_thresholds_do_not_change_direction_approval(self):
         rules,evidence=adjusted_rules(candidate(), 'LONG',app.DEFAULT_AGENT_RULES['strategist'])
         self.assertEqual(rules['fundamental_confirmation_min_confidence'],.6)
-        self.assertAlmostEqual(rules['countertrend_long_min_confidence'],.825)
+        self.assertAlmostEqual(rules['countertrend_long_min_confidence'],.85)
         self.assertEqual(rules['conditional_mean_reversion_min_confidence'],.7)
         for side in ['LONG','SHORT']:
             c=candidate(side,.83,'bearish' if side=='LONG' else 'bullish')
             self.assertTrue(app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])['accepted'])
             c['confidence']=.82
-            self.assertFalse(app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])['accepted'])
+            self.assertTrue(app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])['accepted'])
 
 
 class VolumeRiskTests(unittest.TestCase):
     setUp=fixtures.DatabaseTests.setUp
-    def test_risk_agrees_on_countertrend_threshold_and_retains_half_allocation(self):
+    def test_v7_directional_candidate_without_boundary_is_not_forced_into_breakout(self):
+        for side in ['LONG','SHORT']:
+            c=candidate(side,.9,'mixed')
+            rules=copy.deepcopy(app.DEFAULT_AGENT_RULES['strategist'])
+            rules['recent_trend_enabled']=False
+            gate=app.evaluate_strategist_gate(c,side,[],rules)
+            self.assertTrue(gate['accepted'],gate['rejection_reasons'])
+            self.assertIsNone(gate['strategy_framework'])
+            self.assertIsNone(gate['entry_setup'].get('framework'))
+            with patch.object(app,'record_agent_event'):
+                risk=app.RiskManagerAgent().review_news_demo_candidate(
+                    candidate=c,
+                    strategy={'position':side,'leverage':2,'decision_gate':gate},
+                    account={'available':True,'equity':10000,'cash_available':10000},
+                    broker_snapshot={'available':True,'positions':[]},
+                    instrument={
+                        'resolved':True,'instrument_id':'test','currency':'USD',
+                        'supported_asset':True,'currently_tradeable':True,'exchange_open':True,
+                        'buy_enabled':True,'short_enabled':True,
+                    },
+                    atr14=2,
+                )
+            self.assertEqual(risk['decision'],'accepted',risk)
+            self.assertTrue(risk['execution_ready'],risk['execution_reasons'])
+            self.assertIsNone(risk['breakout_assessment'])
+            self.assertFalse(any('crossed observed monthly/weekly boundary' in reason
+                                 for reason in risk['reasons']))
+
+    def test_risk_sizes_daily_trend_opposition_without_confidence_thresholds(self):
         for side in ['LONG','SHORT']:
             c=candidate(side,.83,'bearish' if side=='LONG' else 'bullish')
             with patch.object(app,'record_agent_event'):
@@ -169,7 +196,8 @@ class VolumeRiskTests(unittest.TestCase):
                 risk=app.RiskManagerAgent().review_news_demo_candidate(candidate=c,
                     strategy={'position':side,'leverage':2},account={'available':True,'equity':10000,'cash_available':10000},
                     broker_snapshot={'available':True,'positions':[]},instrument={'resolved':True},atr14=2)
-            self.assertEqual(risk['decision'],'rejected')
+            self.assertEqual(risk['decision'],'accepted')
+            self.assertEqual(risk['risk_budget_multiplier'],.5)
 
     def test_submission_refreshes_volume_and_cannot_reuse_saved_confirmation(self):
         import asyncio

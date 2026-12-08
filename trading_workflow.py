@@ -496,7 +496,7 @@ def exit_reason(trade: dict, mark: float, now: datetime | None = None) -> str | 
 
 def recent_entry_requirements(candidate, side, rules):
     """Shared Strategy/Risk guard; a news score never becomes a short probability."""
-    from volume_context import confirmation, adjusted_rules
+    from volume_context import confirmation
     recent = active_recent_trend(candidate, rules)
     result = {'active': bool(recent), 'reasons': [], 'recent_trend': recent,
               'auto_confirm_enabled': rules.get('trend_auto_confirm_enabled', True),
@@ -559,18 +559,39 @@ def recent_entry_requirements(candidate, side, rules):
             result['confirmation_message'] = (' Countertrend review passed from the Strategist\'s combined fresh market evidence; '
                 'Risk Manager still evaluates the selected direction, protection, target and payoff.')
     else:
-        # Direction has already been selected from post-news/session price data;
-        # Researcher disagreement is measured and logged, not a second gate.
-        result['confirmation_status'] = 'market_direction_selected'
-    if result['confirmation_status'] != 'not_required':
+        research_signal = str(candidate.get('signal') or '').lower()
+        research_side = ('LONG' if research_signal == 'bullish' else
+                         'SHORT' if research_signal == 'bearish' else None)
+        if research_side and research_side != side:
+            volume_check = confirmation(candidate, side, rules)
+            result['setup'] = {
+                'approved': bool(volume_check.get('qualified')),
+                'framework': 'RECENT_TREND_CONTINUATION',
+                'confirmation_source': 'fresh_rvol_vwap_follow_through',
+                'volume_confirmation': volume_check,
+            }
+            result['volume_confirmation'] = volume_check
+            result['confirmation_status'] = (
+                'confirmed' if volume_check.get('qualified') else 'awaiting_measurement'
+            )
+            if not volume_check.get('qualified'):
+                result['reasons'].append(
+                    'Recent-trend direction opposes the Researcher bias without fresh RVOL/VWAP follow-through.'
+                )
+                if volume_check.get('reason'):
+                    result['reasons'].append(volume_check['reason'])
+            else:
+                result['confirmation_message'] = (
+                    ' Recent-trend direction opposing the Researcher bias passed fresh RVOL/VWAP follow-through; '
+                    'Risk Manager still evaluates protection, target, payoff and portfolio limits.'
+                )
+    if result['confirmation_status'] in {'confirmed', 'awaiting_measurement'}:
         if not result['auto_confirm_enabled']:
             result['confirmation_status'] = 'automatic_confirmation_disabled'
             result['reasons'].append('Strategist auto-confirm is OFF; this entry needs confirmation and is held for review. Enable auto-confirm to allow a fresh measured reassessment.')
             result['confirmation_message'] = ' Strategist auto-confirm OFF: entry held for review; confirmation is not bypassed.'
         elif result['confirmation_status'] == 'confirmed':
             result['confirmation_message'] = ' Strategist auto-confirm ON: measured entry confirmation passed automatically; confidence, risk and execution gates still apply.'
-        elif result['confirmation_status'] == 'market_direction_selected':
-            result['confirmation_message'] = ' Strategist direction is based on measured market reaction; Researcher bias remains comparison context.'
         else:
             result['confirmation_message'] = ' Strategist auto-confirm ON: awaiting measured entry confirmation; no entry authorized by this confirmation check.'
     result['required_confidence'] = 0.0

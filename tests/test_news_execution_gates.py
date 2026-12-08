@@ -35,6 +35,7 @@ if importlib.util.find_spec("openai") is None:
 
 import makemoney
 from integrations import EtoroBrokerAdapter
+from trading_workflow import select_entry_side
 
 
 class NewsExecutionGateRegressionTests(unittest.TestCase):
@@ -113,6 +114,19 @@ class NewsExecutionGateRegressionTests(unittest.TestCase):
             research_decision="accepted", strategy_result=accepted,
             risk_result=accepted, execution_result={"decision": "pending", "reasons": ["Automated demo orders are disabled."]},
         ), "ANALYSIS_ONLY")
+
+    def test_lifecycle_notes_show_analysis_blocker_before_skipped_execution_reason(self):
+        notes = makemoney.news_candidate_lifecycle_notes(
+            ["No crossed observed monthly/weekly boundary."],
+            ["Risk Manager did not approve this candidate."],
+        )
+        self.assertIn("No crossed observed monthly/weekly boundary.", notes)
+        self.assertNotIn("Risk Manager did not approve", notes)
+
+        execution_notes = makemoney.news_candidate_lifecycle_notes(
+            [], ["Broker positions snapshot is unavailable."],
+        )
+        self.assertIn("Broker positions snapshot is unavailable.", execution_notes)
 
     def test_legacy_news_lifecycle_status_is_inferred_without_database_rewrite(self):
         connection = sqlite3.connect(":memory:")
@@ -201,20 +215,20 @@ class NewsExecutionGateRegressionTests(unittest.TestCase):
         self.assertEqual(result["daily_trend_alignment"], "unavailable")
         self.assertFalse(result["market_quote_available"])
 
-    def test_conditional_mean_reversion_long_and_short_are_accepted_with_entry_zones(self):
+    def test_countertrend_reversal_label_does_not_create_a_direction(self):
         rules = dict(makemoney.DEFAULT_AGENT_RULES["strategist"])
         scenarios = [
-            ("bearish", "bullish", 95.0, "LONG", 92.0, 110.0),
-            ("bullish", "bearish", 105.0, "SHORT", 90.0, 108.0),
+            ("bearish", "bullish", 95.0),
+            ("bullish", "bearish", 105.0),
         ]
-        for sentiment, trend, price, expected_position, floor, ceiling in scenarios:
+        for sentiment, trend, price in scenarios:
             candidate = {
                 "ticker": "ACME", "company_name": "Acme", "signal": sentiment,
                 "company_news_sentiment": sentiment, "confidence": 0.9,
                 "ai_analysis": {"reaction_assessment": "temporary"},
-                "news_reaction": {"available": True, "anchor": 110 if expected_position == "LONG" else 90,
+                "news_reaction": {"available": True, "anchor": 110 if price < 100 else 90,
                                   "low": 90, "high": 110, "last": price,
-                                  "previous": price-1 if expected_position == "LONG" else price+1},
+                                  "previous": price-1 if price < 100 else price+1},
                 "price": price,
                 "daily_trend_context": {
                     "available": True, "trend_state": trend, "sma50": 100.0,
@@ -228,13 +242,11 @@ class NewsExecutionGateRegressionTests(unittest.TestCase):
                 result = makemoney.StrategistAgent().analyze_and_decide({
                     "tech_data": candidate, "energy_data": candidate, "recent_news": [],
                 })
-            self.assertEqual(result["position"], expected_position)
-            self.assertTrue(result["decision_gate"]["accepted"], result["decision_gate"]["rejection_reasons"])
-            self.assertEqual(result["decision_gate"]["strategy_framework"], "CONDITIONAL_MEAN_REVERSION")
-            self.assertIn(f"ENTRY_ZONE: {floor:.4f} to {ceiling:.4f}", result["notes"])
-            self.assertIn("SOURCE_ATR: 10", result["notes"])
+            self.assertEqual(result["position"], "HOLD")
+            self.assertFalse(result["decision_gate"]["accepted"])
+            self.assertNotEqual(result["decision_gate"].get("strategy_framework"), "CONDITIONAL_MEAN_REVERSION")
 
-    def test_conditional_mean_reversion_rejects_insufficient_sma_variance(self):
+    def test_research_and_reversal_context_without_fresh_market_evidence_holds(self):
         candidate = {
             "ticker": "ACME", "company_news_sentiment": "bearish", "confidence": 0.2,
             "price": 110.0, "fundamentals": {},
@@ -245,15 +257,10 @@ class NewsExecutionGateRegressionTests(unittest.TestCase):
                 "sma200": 90.0, "atr14": 10.0,
             },
         }
-        result = makemoney.evaluate_strategist_gate(
-            candidate, "LONG", [], dict(makemoney.DEFAULT_AGENT_RULES["strategist"]),
+        self.assertEqual(
+            select_entry_side(candidate, dict(makemoney.DEFAULT_AGENT_RULES["strategist"])),
+            "HOLD",
         )
-        self.assertFalse(result["accepted"])
-        self.assertIn(
-            "Asset lacks sufficient mathematical variance from the pre-news anchor to justify a countertrend entry.",
-            result["rejection_reasons"],
-        )
-        self.assertFalse(any("countertrend confidence" in reason.lower() for reason in result["rejection_reasons"]))
 
     def test_risk_analysis_completes_but_marks_missing_execution_inputs(self):
         rules = {
@@ -440,18 +447,16 @@ class NewsExecutionGateRegressionTests(unittest.TestCase):
                 "status": "available", "signal": "neutral", "confidence": 0.2,
                 "summary": "No directional evidence.",
             }
-            rejected_result = asyncio.run(makemoney.run_etoro_news_research_cycle(settings))
+            neutral_result = asyncio.run(makemoney.run_etoro_news_research_cycle(settings))
 
         self.assertEqual(result["status"], "analysis_complete")
         self.assertEqual(result["research_candidates"][0]["analysis_decision"], "accepted")
-        rejected_candidate = rejected_result["research_candidates"][0]
-        self.assertEqual(rejected_candidate["analysis_decision"], "rejected")
-        self.assertEqual(rejected_candidate["agent_workflow"]["strategist"]["decision"], "skipped")
-        self.assertEqual(rejected_candidate["agent_workflow"]["risk_manager"]["decision"], "skipped")
-        self.assertEqual(rejected_candidate["agent_workflow"]["execution"]["decision"], "skipped")
-        self.assertEqual(strategist.analyze_and_decide.call_count, 1)
-        self.assertEqual(risk.review_news_demo_candidate.call_count, 1)
-        self.assertEqual(execution.review_news_demo_candidate.call_count, 1)
+        neutral_candidate = neutral_result["research_candidates"][0]
+        self.assertEqual(neutral_candidate["analysis_decision"], "accepted")
+        self.assertEqual(neutral_candidate["agent_workflow"]["strategist"]["decision"], "accepted")
+        self.assertEqual(strategist.analyze_and_decide.call_count, 2)
+        self.assertEqual(risk.review_news_demo_candidate.call_count, 2)
+        self.assertEqual(execution.review_news_demo_candidate.call_count, 2)
 
 
 if __name__ == "__main__":

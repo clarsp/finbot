@@ -13,7 +13,7 @@ class HistoryCleanupTests(unittest.TestCase):
         CREATE TABLE trade_events(id INTEGER PRIMARY KEY,trade_id INTEGER REFERENCES trades(id),created_at TEXT,stage TEXT,agent_name TEXT,status TEXT,decision TEXT,message TEXT,details TEXT);
         CREATE TABLE broker_closed_positions(position_id TEXT PRIMARY KEY,net_profit REAL,closed_at TEXT,fees REAL,payload TEXT);
         CREATE TABLE shadow_exits(trade_id INTEGER REFERENCES trades(id),variant TEXT,horizon_hours REAL,payload TEXT);
-        CREATE TABLE broker_actions(id INTEGER,trade_id INTEGER REFERENCES trades(id),payload TEXT);
+        CREATE TABLE broker_actions(id INTEGER,trade_id INTEGER REFERENCES trades(id),payload TEXT,kind TEXT,state TEXT,attempts INTEGER,order_id TEXT,position_id TEXT,last_attempt_at REAL);
         CREATE TABLE position_management(trade_id INTEGER REFERENCES trades(id));
         CREATE TABLE users(id INTEGER PRIMARY KEY,name TEXT,password_hash TEXT);
         CREATE TABLE profile_memberships(profile_id INTEGER,user_id INTEGER);
@@ -36,7 +36,7 @@ class HistoryCleanupTests(unittest.TestCase):
         trade(1,'2026-10-11 10:00:00','OPEN');trade(2,'2026-10-12 05:20:31','CLOSED','p2','o2');trade(3,'2026-10-10','REJECTED_EXECUTION');trade(4,'2026-10-09','OPEN');trade(6,'2026-10-13');trade(7,'2026-10-10',reference='uncertain-local-request');trade(8,'2026-10-10',position='other-broker-position');trade(9,'invalid-date')
         self.c.execute("INSERT INTO broker_closed_positions VALUES ('p2',42,'2026-10-14',0,'{}')")
         self.c.execute("INSERT INTO shadow_exits VALUES (4,'one-atr',336,'{\"observations\":[1,2,3]}')")
-        self.c.execute("INSERT INTO broker_actions VALUES (1,2,'{}')");self.c.execute('INSERT INTO position_management VALUES (2)')
+        self.c.execute("INSERT INTO broker_actions(id,trade_id,payload) VALUES (1,2,'{}')");self.c.execute('INSERT INTO position_management VALUES (2)')
         for i,tid,decision,date in [(1,1,'accepted','2026-10-11'),(2,2,'submitted','2026-10-12'),(3,3,'uncertain','2026-10-10'),(4,6,'rejected','2026-10-13')]:
             self.c.execute('INSERT INTO trade_events VALUES (?,?,?,?,?,?,?,?,?)',(i,tid,date,'execution','execution','completed',decision,'fixture','{}'))
         self.legacy={'trade':{'id':5,'created_at':'2026-10-11','symbol':'OLD','status':'REJECTED_RESEARCH'},'events':[]}

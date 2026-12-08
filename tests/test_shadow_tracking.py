@@ -104,11 +104,14 @@ class WorkflowTests(unittest.TestCase):
     trade=fixtures.DatabaseTests.trade
     row=fixtures.DatabaseTests.row
     update=fixtures.DatabaseTests.update
+    approved_strategist=fixtures.DatabaseTests.approved_strategist
 
     def test_final_submission_plan_then_fill_and_maintenance(self):
         import asyncio
+        self.rules['risk_manager']['shadow_tracking_enabled']=True
         tid=self.trade()
-        asyncio.run(app.place_analysis_candidate_demo_order(tid))
+        with patch.object(app,'StrategistAgent',return_value=self.approved_strategist('LONG')):
+            asyncio.run(app.place_analysis_candidate_demo_order(tid))
         self.assertEqual(app.get_shadow_exits(),[])
         row=self.row(tid)
         policy=json.loads(row['policy_json'])

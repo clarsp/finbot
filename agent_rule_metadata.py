@@ -1,4 +1,24 @@
 """Shared descriptions for local controls and the reporting configuration mirror."""
+LEGACY_AGENT_RULES = {
+    'researcher': frozenset({'min_confidence'}),
+    'strategist': frozenset({
+        'allow_mixed_trend_reversals',
+        'conditional_mean_reversion_confirmation_atr',
+        'conditional_mean_reversion_min_atr_multiple',
+        'conditional_mean_reversion_min_confidence',
+        'conditional_mean_reversion_stop_cushion_atr',
+        'countertrend_long_min_confidence',
+        'countertrend_short_min_confidence',
+        'fundamental_confirmation_min_confidence',
+        'min_confidence',
+        'require_company_specific_news_for_countertrend_long',
+        'require_company_specific_news_for_countertrend_short',
+        'require_company_specific_news_for_fundamental_confirmation',
+        'volume_confidence_relaxation',
+    }),
+    'risk_manager': frozenset({'trend_opposition_min_confidence'}),
+}
+
 AGENT_RULE_HELP = {'profit_review_exits_enabled': 'Allow a news or sizing review to request closure only above the '
                                 'conservative net-profit floor. Never authorizes a discretionary losing '
                                 'exit. SL/TP and explicit user closes remain active.',
@@ -72,9 +92,8 @@ AGENT_RULE_HELP = {'profit_review_exits_enabled': 'Allow a news or sizing review
                             'uncertain submissions and open positions are preserved. Default: 3 days.',
  'analysis_archive_retention_days': 'Permanently purge never-submitted analysis after this many days. It remains restorable between the active and archive horizons. Broker-linked and uncertain submissions are never eligible. Default: 7 days.',
  'operational_history_retention_days': 'Retain legacy signal-polling rows for this many days, while always keeping the latest row per sector. Detailed lifecycle evidence remains in trade events. Default: 3 days.',
- 'conditional_mean_reversion_confirmation_atr': 'Required completed-bar recovery from the post-news extreme '
-                                                'before entering the reversal.',
- 'allow_mixed_trend_reversals': 'Allow measured temporary dips/rallies to reverse in a mixed daily trend, using half the normal risk budget. Reversal confirmation remains required.',
+ 'conditional_mean_reversion_confirmation_atr': 'Legacy saved setting; current V7 entry confirmation does not use this recovery threshold.',
+ 'allow_mixed_trend_reversals': 'Legacy saved setting. Mixed daily-trend candidates use the normal V7 combined-market-evidence rules; changing this value does not affect decisions.',
  'fresh_boundary_entries_enabled': 'Pass measured boundary-crossing and completed-bar follow-through evidence to Risk Manager for entry, protection, and payoff assessment.',
  'short_term_trend_enabled': 'Use the completed close/SMA5/SMA14 direction as evidence for the Strategist alternate-side review. It does not independently authorize a trade.',
  'structure_entry_room_enabled': 'Include nearby daily, weekly, and monthly opposing structure in Strategist evidence and Risk Manager payoff review. Structure proximity alone does not veto direction.',
@@ -85,7 +104,7 @@ AGENT_RULE_HELP = {'profit_review_exits_enabled': 'Allow a news or sizing review
  'minimum_session_remaining_minutes': 'Do not open an ordinary intraday thesis with fewer regular-session minutes remaining. Default 30.',
  'high_beta_size_threshold': 'Above this beta, Risk Manager reduces allocation; it never increases allocation for high beta.',
  'high_beta_minimum_multiplier': 'Smallest allocation multiplier allowed for a high-beta candidate before ordinary portfolio caps are applied.',
- 'conditional_mean_reversion_min_confidence': 'Legacy setting retained for saved configurations; v6 direction does not use Researcher confidence as a trade-direction gate.',
+ 'conditional_mean_reversion_min_confidence': 'Legacy saved setting; Researcher confidence does not gate current V7 direction or mean-reversion approval.',
  'conditional_mean_reversion_stop_cushion_atr': 'Place the protective stop this many ATR units beyond the '
                                                 'measured news-reaction extreme.',
  'max_research_age_hours': 'A manual candidate older than this needs fresh research before submission.',
@@ -98,19 +117,18 @@ AGENT_RULE_HELP = {'profit_review_exits_enabled': 'Allow a news or sizing review
  'estimated_financing_annual_pct': 'Fallback annual financing-rate estimate used over the planned holding '
                                    'period.',
  'enabled': 'Whether this agent participates in analysis cycles.',
- 'min_confidence': 'Researcher confidence is retained for comparison and reporting; it does not gate a relevant catalyst or represent the probability of trade success.',
+ 'min_confidence': 'Researcher confidence is retained for comparison and reporting; no confidence threshold gates a market-selected direction or represents the probability of trade success.',
  'allowed_sectors': 'Research candidates outside these sectors are rejected.',
  'max_fetch_per_cycle': 'Maximum number of unique feed candidates analyzed per cycle. The pool rotates '
                         'across cycles; with OpenAI enabled, each candidate may use a research call and a '
                         'separate risk trend-review call.',
  'include_market_fundamentals': 'Fetch Yahoo Finance company statements for strategist checks and include '
                                 'them in OpenAI research when enabled.',
- 'fundamental_confirmation_min_confidence': 'Legacy setting retained for saved configurations; v6 records fundamentals as context and does not use them to gate market-selected direction.',
- 'countertrend_short_min_confidence': 'Legacy setting retained for saved configurations; v6 requires measured post-news price confirmation for a market reversal.',
- 'countertrend_long_min_confidence': 'Legacy setting retained for saved configurations; v6 requires measured post-news price confirmation for a market reversal.',
- 'conditional_mean_reversion_min_atr_multiple': 'Minimum measured post-news excursion from the pre-news '
-                                                'price, in ATR14 multiples. A temporary news assessment and '
-                                                'completed-bar reversal confirmation are also required.',
+ 'fundamental_confirmation_min_confidence': 'Legacy saved setting; fundamentals are recorded as context and do not gate market-selected direction.',
+ 'countertrend_short_min_confidence': 'Legacy saved setting; countertrend direction requires measured market confirmation, not a Researcher confidence threshold.',
+ 'countertrend_long_min_confidence': 'Legacy saved setting; countertrend direction requires measured market confirmation, not a Researcher confidence threshold.',
+ 'conditional_mean_reversion_min_atr_multiple': 'Legacy saved setting; current V7 entry confirmation does not use this excursion threshold.',
+ 'conditional_mean_reversion_stop_cushion_atr': 'Legacy saved setting; current V7 entry protection does not use this mean-reversion stop cushion.',
  'strong_fundamentals_min_revenue_growth_pct': 'Revenue growth threshold for one of the metrics used to '
                                                'identify strong company fundamentals.',
  'strong_fundamentals_min_net_profit_margin_pct': 'Net margin threshold for one of the metrics used to '
@@ -124,20 +142,15 @@ AGENT_RULE_HELP = {'profit_review_exits_enabled': 'Allow a news or sizing review
                                                 'considered.',
  'weak_fundamentals_min_debt_to_equity': 'Debt/equity at or above this value counts as one of five '
                                          'weak-company indicators.',
- 'require_company_specific_news_for_fundamental_confirmation': 'Require a company-specific headline in the '
-                                                               'same direction before lowering the '
-                                                               'confidence threshold for a '
-                                                               'fundamentals-aligned trade.',
- 'require_company_specific_news_for_countertrend_short': 'Require a directly company-linked bearish headline '
-                                                         'before shorting against strong fundamentals or '
-                                                         'bullish news.',
- 'require_company_specific_news_for_countertrend_long': 'Require a directly company-linked bullish headline '
-                                                        'before going long against weak fundamentals or '
-                                                        'bearish news.',
+ 'require_company_specific_news_for_fundamental_confirmation': 'Legacy saved setting; company-specific news contributes to recorded alignment, but this toggle does not change trade approval.',
+ 'require_company_specific_news_for_countertrend_short': 'Legacy saved setting; this toggle does not change current short-entry approval.',
+ 'require_company_specific_news_for_countertrend_long': 'Legacy saved setting; this toggle does not change current long-entry approval.',
  'require_current_market_quote': 'Execution requires a fresh eToro quote. Missing quotes do not block news '
                                  'or company analysis.',
  'default_leverage': "Starting leverage for a candidate; the Strategist's final leverage is persisted with "
                      'its exits.',
+ 'minimum_leverage': 'Minimum leverage for every proposed and executed position. The application floor is 2x.',
+ 'maximum_leverage': 'Maximum leverage for a proposed position. Values below 2x are rejected.',
  'max_leverage': "Upper leverage limit for the strategist's proposed position.",
  'position_limit': 'Maximum fraction of starting capital allocated to one trade.',
  'max_drawdown': 'Risk rejection threshold for modeled account drawdown.',
@@ -200,10 +213,10 @@ def rule_metadata(rules):
     return {agent: {key: {"label": AGENT_RULE_LABELS.get(key, key.replace("_", " ").title()), "help": AGENT_RULE_HELP.get(key, ""), "unit": "USD" if key in {"profit_trailing_prime_arm_usd","profit_trailing_major_arm_usd"} else "fraction" if key.endswith("_pct") or key.endswith("_fraction") else "ATR" if key.startswith("profit_trailing_") and key.endswith("_atr") else "minutes" if key == "profit_trailing_interval_minutes" else ""} for key in values if key != "status"} for agent, values in rules.items() if isinstance(values, dict)}
 
 AGENT_RULE_HELP.update({
-    'volume_confirmation_enabled': 'Allow fresh direction-aligned RVOL/VWAP evidence to reduce directional confidence thresholds. Reversal measurements and all capital risk limits remain unchanged.',
+    'volume_confirmation_enabled': 'Use fresh RVOL/VWAP follow-through to confirm recent-trend entries opposing Researcher bias, and apply the fresh strong-opposing-tape deferral. It does not lower confidence thresholds or change sizing.',
     'volume_min_rvol': 'Minimum cumulative regular-session volume relative to the same elapsed slots across 10–20 prior complete sessions. Default 1.5.',
     'volume_max_vwap_distance_atr': 'Maximum distance on the proposed side of session VWAP in daily ATR units. Default 0.75. Requires completed-bar directional follow-through.',
-    'volume_confidence_relaxation': 'Directional confidence reduction, maximum 0.05 (five percentage points); countertrend capped at 0.025. Effective threshold never below 0.60 or above its original value. No sizing increase.',
+    'volume_confidence_relaxation': 'Legacy saved setting; V7 does not relax Researcher-confidence thresholds or use this value for approval or sizing.',
 })
 
 AGENT_RULE_HELP['recent_trend_enabled'] = 'Use recent 7/14-session price direction, five-session average slope and recent ranges/completed weeks for entry bias. Company quality cannot reverse it; opposing entries require measured reversals. Missing directional evidence retains legacy rules. Risk allocation never increases solely from this analysis.'

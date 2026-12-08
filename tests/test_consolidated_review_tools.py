@@ -14,7 +14,7 @@ class ConsolidationTests(unittest.TestCase):
     def setUp(self):fixtures.DatabaseTests.setUp(self)
 
     def test_position_manager_owns_durable_daily_audit_without_broker_requests(self):
-        tid=self.trade();self.update(tid,status='OPEN',entry_price=100,quantity=1,stop_loss_price=96,take_profit_price=106)
+        tid=self.trade();self.update(tid,status='OPEN',broker_position_id='position-1',entry_price=100,quantity=1,stop_loss_price=96,take_profit_price=106)
         before=self.row(tid);manager=app.PositionManagerAgent()
         report=manager.audit_configuration_if_due()
         self.assertEqual(report['total_trades_audited'],1)
@@ -24,11 +24,11 @@ class ConsolidationTests(unittest.TestCase):
         self.adapter.get_positions.assert_not_called();self.adapter.modify_position.assert_not_called();self.submit.assert_not_awaited()
 
     def test_audit_scope_is_explicit_and_bounded(self):
-        for _ in range(52):
-            tid=self.trade();self.update(tid,status='CLOSED',entry_price=100,stop_loss_price=96,take_profit_price=106)
+        for index in range(52):
+            tid=self.trade();self.update(tid,status='OPEN',broker_position_id=f'position-{index}',entry_price=100,stop_loss_price=96,take_profit_price=106)
         result=app.PositionManagerAgent().audit_configuration()
         self.assertEqual(result['total_trades_audited'],50)
-        self.assertEqual(result['scope'],'latest_50_eligible_trades')
+        self.assertEqual(result['scope'],'latest_50_active_broker_positions')
         self.assertEqual(len(result['results']),50)
 
     def test_old_auditor_name_is_compatibility_helper_not_seventh_agent(self):
@@ -50,7 +50,7 @@ class ConsolidationTests(unittest.TestCase):
         self.assertEqual(self.row(tid),before);fetch.assert_awaited_once();self.submit.assert_not_awaited()
 
     def test_new_reviews_include_saved_audit_and_path_evidence_without_reclassifying_returns(self):
-        tid=self.trade();self.update(tid,status='OPEN',entry_price=100,stop_loss_price=96,take_profit_price=106)
+        tid=self.trade();self.update(tid,status='OPEN',broker_position_id='position-1',entry_price=100,stop_loss_price=96,take_profit_price=106)
         app.PositionManagerAgent().audit_configuration()
         app.record_trade_event(tid,'validation','performance_analyst','completed','observed','Retrospective scenario',
             dict(validation_type='historical_trade_outcome',available=True,first_exit='take_profit',validation_scope='counterfactual_opportunity'))

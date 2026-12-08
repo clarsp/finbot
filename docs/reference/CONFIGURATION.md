@@ -74,21 +74,28 @@ Agent rules are edited in the sidebar and persisted in SQLite. The interface dis
 
 ### Researcher
 
-- `enabled`, `min_confidence`, `allowed_sectors`, `max_fetch_per_cycle`
+- `enabled`, `allowed_sectors`, `max_fetch_per_cycle`
 - `include_market_fundamentals`, `default_leverage`
 
 The active eToro news workflow discovers candidates dynamically. Some legacy researcher fields are hidden there because they apply only to local simulation.
+`min_confidence` is retained in saved configurations but does not gate research
+or market-selected direction.
 
 ### Strategist
 
-- Base and fundamentals-confirmed confidence thresholds
-- Countertrend LONG and SHORT confidence thresholds
-- Conditional mean-reversion excursion, reversal, confidence and stop-cushion thresholds
-- Strong/weak fundamental thresholds
-- Company-specific news requirements
+- Recent trend, auto-confirm and volume-confirmation controls
+- Combined direction evidence score and separation thresholds
+- Session timing and structure context
+- Strong/weak fundamental reference thresholds
 - Integer default and maximum leverage
 
-The Strategist supports directional news LONG/SHORT and conditional mean reversion. Exchange-local market session, SMA trend and ATR are evidence; session timing does not independently create direction.
+Researcher-confidence thresholds, company-specific-news toggles, mixed-trend
+reversal toggle and v3 conditional-mean-reversion confidence/ATR values remain
+stored for compatibility, but are not editable or used for current decisions.
+V7 selects directional LONG/SHORT from combined market evidence; an entry that
+opposes recent trend needs measured post-news confirmation. Exchange-local market
+session, SMA trend and ATR are evidence; session timing does not independently
+create direction.
 
 ### Risk Manager
 
@@ -467,12 +474,13 @@ stops. See POSITION_MANAGEMENT.md for persistence and direction handling.
 ### Volume-supported qualification (3 November 2026)
 
 Strategist exposes `volume_confirmation_enabled` (true), `volume_min_rvol` (1.5,
-range 1–10), `volume_max_vwap_distance_atr` (0.75, range 0.05–2) and
-`volume_confidence_relaxation` (0.05, range 0–0.05). These use the existing GUI
-agent-rule controls, reporting metadata and validated Telegram setting path.
-The confidence adjustment is capped at 0.025 for countertrend thresholds and
-never increases risk allocation. No data-source credential or schema change is
-required. Missing/stale evidence restores baseline confidence rules.
+range 1–10) and `volume_max_vwap_distance_atr` (0.75, range 0.05–2). Fresh
+RVOL/VWAP follow-through confirms recent-trend entries opposing the Researcher
+bias; fresh strong opposing tape can defer an entry. Neither behavior changes
+confidence thresholds or risk allocation. The historical
+`volume_confidence_relaxation` value remains in saved configurations but is
+inactive and not editable. Missing/stale confirmation does not create an
+ordinary confidence gate; entries that require trend confirmation remain held.
 See [volume qualification](LOCAL_MVP.md#volume-supported-directional-qualification--3-november-2026)
 for calculation, discovery priority and unchanged reversal/capital limits.
 
@@ -528,3 +536,10 @@ measured entries. OFF holds entries needing confirmation, rather than bypassing
 confirmation. Available in the existing agent sidebar, reporting metadata and
 Telegram `/set strategist trend_auto_confirm_enabled false`. The execution/demo
 master switches and all risk limits remain independent.
+
+Recent-trend entries opposing Researcher bias require fresh RVOL/VWAP
+follow-through; entries opposing the recent trend require measured post-news
+reversal evidence. Entries aligned with both do not need extra confirmation.
+Legacy Researcher-confidence thresholds, company-news toggles and the mixed-trend
+reversal toggle remain stored for compatibility but cannot be edited or used to
+change current decisions.

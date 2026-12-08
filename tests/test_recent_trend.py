@@ -64,7 +64,7 @@ class RecentCalculationTests(unittest.TestCase):
         # The result is unchanged by appending then excluding future bars upstream.
         cutoff=f.index[-1];extended=bars();self.assertEqual(result,analyze_recent_trend(extended.loc[extended.index<=cutoff]))
 
-    def test_meta_entry_bearish_even_while_saved_sma_ordering_is_mixed(self):
+    def test_recent_trend_alone_cannot_create_a_direction_without_fresh_market_evidence(self):
         raw=json.loads((Path(__file__).parent/'fixtures/meta_pre_entry_20261023.json').read_text())
         f=pd.DataFrame(raw['rows']);f.index=pd.to_datetime(f.pop('timestamp'),utc=True).dt.tz_convert('America/New_York')
         f['atr14']=25.283564976283483;f['sma50']=663.5766625976562;f['sma200']=631.6591571044922
@@ -75,7 +75,7 @@ class RecentCalculationTests(unittest.TestCase):
         self.assertAlmostEqual(daily['recent_trend']['return_14_sessions_pct'],-13.3818609,places=5)
         c=candidate();c.update(signal='bullish',company_news_sentiment='bullish',daily_trend_context=daily,price=641.11,
             market_quote={'bid':641.,'ask':641.11},volume_context={'available':False})
-        self.assertEqual(select_entry_side(c,app.DEFAULT_AGENT_RULES['strategist']),'SHORT')
+        self.assertEqual(select_entry_side(c,app.DEFAULT_AGENT_RULES['strategist']),'HOLD')
         gate=app.evaluate_strategist_gate(c,'SHORT',[],app.DEFAULT_AGENT_RULES['strategist'])
         self.assertFalse(gate['accepted']);self.assertIn('RVOL/VWAP',' '.join(gate['rejection_reasons']))
         self.assertFalse(app.evaluate_strategist_gate(c,'LONG',[],app.DEFAULT_AGENT_RULES['strategist'])['accepted'])
@@ -90,42 +90,48 @@ class RecentGateTests(unittest.TestCase):
             self.assertEqual(select_entry_side(c,app.DEFAULT_AGENT_RULES['strategist']),side)
             gate=app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])
             self.assertTrue(gate['accepted'],gate['rejection_reasons'])
-            self.assertAlmostEqual(gate['required_confidence'],.65)
+            self.assertEqual(gate['required_confidence'],0.0)
             self.assertFalse(gate['volume_confirmation']['relaxation_used']) # entry volume is not confidence relief
             self.assertIn('Recent price trend:',gate['decision_message'])
             self.assertEqual(gate['fundamental_evidence_role'],'context_only')
             self.assertEqual(gate['strategy_framework'],'RECENT_TREND_CONTINUATION')
-            self.assertEqual(set(gate['volume_confirmation']['thresholds']),{'min_confidence'})
-            self.assertTrue(gate['recent_trend_decision']['entry_confirmation']['qualified'])
+            self.assertEqual(gate['volume_confirmation']['thresholds'],{})
+            self.assertTrue(gate['recent_trend_decision']['setup']['approved'])
             c['volume_context']['available']=False
             self.assertFalse(app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])['accepted'])
 
-    def test_company_quality_does_not_lower_threshold_in_recent_direction_path(self):
+    def test_company_quality_and_research_confidence_do_not_gate_recent_direction(self):
         c=candidate(False,confidence=.67);c['volume_context']['available']=False
         c['fundamentals']={'revenue_yoy_growth_pct':-5,'net_profit_margin_pct':-5,'free_cash_flow_ttm':-100,'debt_to_equity_ratio':3,'trailing_eps':-5}
         gate=app.evaluate_strategist_gate(c,'SHORT',[],app.DEFAULT_AGENT_RULES['strategist'])
-        self.assertAlmostEqual(gate['required_confidence'],.7);self.assertFalse(gate['accepted'])
+        self.assertEqual(gate['required_confidence'],0.0);self.assertTrue(gate['accepted'])
 
     def test_countertrend_high_confidence_alone_cannot_bypass_measured_reversal(self):
         for up,side in [(False,'LONG'),(True,'SHORT')]:
             c=candidate(up,confidence=.99)
             self.assertFalse(app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])['accepted'])
+            self.assertNotEqual(select_entry_side(c,app.DEFAULT_AGENT_RULES['strategist']),side)
             c['ai_analysis']['reaction_assessment']='temporary'
             sign=1 if side=='LONG' else -1;price=c['price']
-            c['news_reaction']={'available':True,'bars':3,'anchor':price+sign*5,'low':price-2,'high':price+2,'last':price,'previous':price-sign*.5}
-            self.assertEqual(select_entry_side(c,app.DEFAULT_AGENT_RULES['strategist']),side)
+            c['news_reaction']={'available':True,'bars':3,'anchor':price-sign*5,'low':price-2,'high':price+2,'last':price,'previous':price-sign*.5}
+            c['daily_trend_context']['short_term_trend_state']='mixed'
+            c['volume_context'].update(
+                last=price, previous=price-sign*.5, vwap=price-sign*.5,
+                vwap_slope='rising' if side=='LONG' else 'falling',
+                intraday_structure_state='bullish' if side=='LONG' else 'bearish',
+                ema9=price, ema20=price-sign*.1)
             self.assertTrue(app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])['accepted'])
             c['confidence']=.84
-            self.assertFalse(app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])['accepted'])
+            self.assertTrue(app.evaluate_strategist_gate(c,side,[],app.DEFAULT_AGENT_RULES['strategist'])['accepted'])
 
-    def test_disabled_missing_mixed_and_neutral_paths_are_explicit(self):
+    def test_disabled_missing_mixed_and_neutral_paths_use_combined_market_evidence(self):
         c=candidate(False,'bullish');rules={**app.DEFAULT_AGENT_RULES['strategist'],'recent_trend_enabled':False}
-        self.assertEqual(select_entry_side(c,rules),'LONG')
+        self.assertEqual(select_entry_side(c,rules),'SHORT')
         for evidence in [{'available':False},{'available':True,'state':'mixed'}]:
             c['daily_trend_context']['recent_trend']=evidence
-            self.assertEqual(select_entry_side(c,app.DEFAULT_AGENT_RULES['strategist']),'LONG')
+            self.assertEqual(select_entry_side(c,app.DEFAULT_AGENT_RULES['strategist']),'SHORT')
         c=candidate();c['signal']='neutral'
-        self.assertEqual(select_entry_side(c,app.DEFAULT_AGENT_RULES['strategist']),'HOLD')
+        self.assertEqual(select_entry_side(c,app.DEFAULT_AGENT_RULES['strategist']),'SHORT')
 
 
 class RecentWorkflowTests(unittest.TestCase):
@@ -192,10 +198,14 @@ class AutoConfirmationTests(unittest.TestCase):
             gate=app.evaluate_strategist_gate(c,side,[],{**app.DEFAULT_AGENT_RULES['strategist'],'trend_auto_confirm_enabled':False})
             self.assertTrue(gate['accepted'],gate['rejection_reasons'])
             self.assertEqual(gate['recent_trend_decision']['confirmation_status'],'not_required')
+            c['volume_context']['available']=False
+            gate=app.evaluate_strategist_gate(c,side,[],{**app.DEFAULT_AGENT_RULES['strategist'],'trend_auto_confirm_enabled':False})
+            self.assertTrue(gate['accepted'],gate['rejection_reasons'])
+            self.assertEqual(gate['recent_trend_decision']['confirmation_status'],'not_required')
 
     def test_off_also_holds_otherwise_confirmed_countertrend_reversal(self):
         c=candidate(False,confidence=.99);price=c['price'];c['ai_analysis']['reaction_assessment']='temporary'
-        c['news_reaction']={'available':True,'bars':3,'anchor':price+5,'low':price-2,'high':price+2,'last':price,'previous':price-.5}
+        c['news_reaction']={'available':True,'bars':3,'anchor':price-.5,'low':price-2,'high':price+2,'last':price,'previous':price-.5}
         rules={**app.DEFAULT_AGENT_RULES['strategist'],'trend_auto_confirm_enabled':False}
         gate=app.evaluate_strategist_gate(c,'LONG',[],rules)
         self.assertTrue(gate['entry_setup']['approved']);self.assertFalse(gate['accepted'])
@@ -207,6 +217,12 @@ class AutoConfirmationWorkflowTests(unittest.TestCase):
     trade=fixtures.DatabaseTests.trade
     row=fixtures.DatabaseTests.row
     update=fixtures.DatabaseTests.update
+
+    def test_legacy_strategy_settings_are_retained_but_not_editable(self):
+        with self.assertRaisesRegex(ValueError, 'no longer affect decisions'):
+            app.update_agent_rules('strategist', {'volume_confidence_relaxation': .02})
+        with self.assertRaisesRegex(ValueError, 'no longer affect decisions'):
+            app.update_agent_rules('strategist', {'allow_mixed_trend_reversals': False})
 
     def test_final_submission_and_risk_respect_off_and_persist_setting(self):
         c=candidate(False,'bullish');c['ticker']='ACME';tid=self.trade('bullish')

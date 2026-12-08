@@ -14,6 +14,8 @@ import os
 import re
 import time
 
+from agent_rule_metadata import LEGACY_AGENT_RULES
+
 log = logging.getLogger(__name__)
 TZ = ZoneInfo('Europe/Stockholm')
 PREFIX = 'FINBOT_TELEGRAM_'
@@ -38,6 +40,7 @@ EDITABLE = {
         'weak_fundamentals_min_debt_to_equity', 'strong_fundamentals_min_net_profit_margin_pct',
         'strong_fundamentals_min_revenue_growth_pct', 'strong_fundamentals_max_debt_to_equity'},
 }
+EDITABLE['strategist'] -= set(LEGACY_AGENT_RULES.get('strategist', frozenset()))
 HELP = ('Finbot private assistant\n/status — worker and automation status\n'
         '/positions — recorded open positions and profit tracking\n/closed — latest broker-confirmed closed trades\n/today — today’s decisions\n'
         '/trade 123 — lifecycle evidence\n/settings position_manager — current rules\n'

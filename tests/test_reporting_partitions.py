@@ -39,6 +39,7 @@ class PartsTests(unittest.TestCase):
   result=p.publish_partitioned(s,client,'datadb','finbot/reporting/shared-demo',lambda m:(calls.append(m),{'status':'staged' if m['action']=='part' else 'imported'})[1],previous_manifest=prior,rebuild_periods={('events','2026-10-22')})
   manifest=gzip.decompress(next(call.kwargs['Body'] for call in client.put_object.call_args_list if '/generations/' in call.kwargs['Key']))
   parts=json.loads(manifest)['parts']
+  self.assertEqual(json.loads(manifest)['closure_reason_export_version'],2)
   self.assertTrue(any(part['object_key']=='old-21' for part in parts));self.assertFalse(any(part['object_key']=='old-22' for part in parts))
   self.assertEqual(result['counts']['events'],9)
  def test_database_snapshot_summarizes_long_evidence_before_partitioning(self):

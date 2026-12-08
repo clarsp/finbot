@@ -1,5 +1,21 @@
 # Current handoff — 24 October 2026
 
+## 1 December: current workspace deployment
+
+- Rebuilt and recreated the existing single Compose service from the current
+  Finbot workspace. Runtime health passed and reports application `7` /
+  workflow `news_reaction_v7`; the deployed `trading_workflow.py` matches the
+  workspace file. No second worker was started and the active database was not
+  opened from the host.
+- Full Finbot test suite passed: 546 tests. Tests logged non-fatal attempts to
+  write the exchange-calendar cache under read-only `/data`.
+- Deployed the dashboard's current workspace to `https://finbot.kujahapa.com`.
+  The deployed JavaScript (`index-BtbLcbMk.js`) and CSS (`index-DuK2QWsP.css`)
+  matched the local production build byte-for-byte. The deployment response
+  confirmed no administrator was created.
+- Dashboard validation passed: 38 frontend tests, 46 backend checks in Docker,
+  and the production build.
+
 ## 15 November: version 7 combined market evidence
 
 - Incremented application and entry workflow to version 7 for the material
